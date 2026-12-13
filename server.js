@@ -351,6 +351,80 @@ function cleanText(v, max) {
   return String(v == null ? '' : v).trim().slice(0, max || 80);
 }
 
+/* ---------------- House payment settings ----------------
+ * Where customers send money (tracked manually, never processed here).
+ * Stored in settings so the house can change it without a code change.
+ * Seeded once: Zelle to the house email; second method empty so e.g.
+ * Cash App can be added later from House View. */
+(function seedPaymentSettings() {
+  const seed = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
+  seed.run('pay_method_1', 'Zelle');
+  seed.run('pay_dest_1', 'niteroithomasdt@gmail.com');
+  seed.run('pay_method_2', '');
+  seed.run('pay_dest_2', '');
+})();
+function getSetting(key) {
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+  return row ? row.value : '';
+}
+function setSetting(key, value) {
+  db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ' +
+    'ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
+}
+function paymentMethods() {
+  const out = [];
+  for (const n of [1, 2]) {
+    const method = getSetting('pay_method_' + n);
+    const destination = getSetting('pay_dest_' + n);
+    if (method && destination) out.push({ method, destination });
+  }
+  return out;
+}
+/* Everything a customer owes across squares, contests, and fantasy. */
+function userBalance(userId) {
+  const items = [];
+  let owed = 0, paidTotal = 0;
+  const squares = db.prepare(
+    `SELECT b.title, b.price, c.square, c.paid
+     FROM claims c JOIN boards b ON b.id = c.board_id
+     WHERE c.user_id = ? ORDER BY b.id, c.square`).all(userId);
+  for (const s of squares) {
+    if (s.paid) paidTotal += s.price;
+    else { owed += s.price; items.push({ label: s.title + ' — square #' + (s.square + 1), amount: s.price }); }
+  }
+  const entries = db.prepare(
+    `SELECT c.kind, c.title, c.entry_fee, e.paid
+     FROM contest_entries e JOIN contests c ON c.id = e.contest_id
+     WHERE e.user_id = ? ORDER BY c.id`).all(userId);
+  for (const e of entries) {
+    if (e.paid) paidTotal += e.entry_fee;
+    else {
+      owed += e.entry_fee;
+      items.push({ label: (e.kind === 'pickem' ? "Pick'em" : 'Parlay') + ' — ' + e.title, amount: e.entry_fee });
+    }
+  }
+  const teams = db.prepare(
+    `SELECT l.name, l.entry_fee, t.paid
+     FROM fantasy_teams t JOIN fantasy_leagues l ON l.id = t.league_id
+     WHERE t.user_id = ? ORDER BY l.id`).all(userId);
+  for (const t of teams) {
+    if (t.paid) paidTotal += t.entry_fee;
+    else { owed += t.entry_fee; items.push({ label: 'Fantasy — ' + t.name, amount: t.entry_fee }); }
+  }
+  return { owed, paidTotal, items };
+}
+function paymentInfoFor(user) {
+  const bal = userBalance(user.id);
+  return {
+    methods: paymentMethods(),
+    owed: bal.owed,
+    paidTotal: bal.paidTotal,
+    items: bal.items,
+    displayName: user.display_name,
+    memoNote: 'Put your display name (' + user.display_name + ') in the memo so the house knows it is you.',
+  };
+}
+
 /* ---------------- Game schedules (NFL / NBA / MLB) ----------------
  * Live from free public APIs, cached 30 minutes server-side.
  * ESPN's scoreboard date-range query is unreliable (400s), so NFL is
@@ -1556,7 +1630,17 @@ async function handleApi(req, res, url) {
        WHERE c.user_id = ? ORDER BY b.id, c.square`).all(user.id);
     const owed = rows.filter(r => !r.paid).reduce((s, r) => s + r.price, 0);
     const paidTotal = rows.filter(r => r.paid).reduce((s, r) => s + r.price, 0);
-    return sendJson(res, 200, { picks: rows, owed, paidTotal });
+    const payment = paymentInfoFor(user);
+    return sendJson(res, 200, {
+      picks: rows, owed, paidTotal,
+      totalOwed: payment.owed, payment,
+    });
+  }
+
+  /* ---- How to pay (signed-in customers only) ---- */
+  if (parts[1] === 'payment-info' && method === 'GET') {
+    if (!user) return sendJson(res, 401, { error: 'Sign in first.' });
+    return sendJson(res, 200, paymentInfoFor(user));
   }
 
   /* ---- Boards (community view) ---- */
@@ -1589,7 +1673,10 @@ async function handleApi(req, res, url) {
       db.prepare('INSERT INTO claims (board_id, square, user_id, created_at) VALUES (?, ?, ?, ?)')
         .run(boardId, square, user.id, Date.now());
       broadcast({ type: 'claim', boardId, square, name: user.display_name });
-      return sendJson(res, 201, { ok: true, board: boardDetail(board, { user, admin }) });
+      return sendJson(res, 201, {
+        ok: true, board: boardDetail(board, { user, admin }),
+        payment: paymentInfoFor(user),
+      });
     }
 
     if (parts[3] === 'unclaim' && method === 'POST') {
@@ -1667,6 +1754,30 @@ async function handleApi(req, res, url) {
     }
 
     if (!admin) return sendJson(res, 401, { error: 'House sign-in required.' });
+
+    if (parts[2] === 'payment-settings' && method === 'POST') {
+      const slots = [1, 2].map(n => ({
+        method: cleanText(body['method' + n], 30),
+        destination: cleanText(body['destination' + n], 120),
+      }));
+      for (const s of slots) {
+        if (s.destination && !s.method) {
+          return sendJson(res, 400, { error: 'Give each payment destination a method name (e.g. Zelle, Cash App).' });
+        }
+        if (s.method && !s.destination) {
+          return sendJson(res, 400, { error: 'Give ' + s.method + ' a destination, or clear the method.' });
+        }
+        if (/^cash$/i.test(s.method)) {
+          return sendJson(res, 400, { error: 'Cash is not accepted. Use an electronic method.' });
+        }
+      }
+      slots.forEach((s, i) => {
+        setSetting('pay_method_' + (i + 1), s.method);
+        setSetting('pay_dest_' + (i + 1), s.destination);
+      });
+      broadcast({ type: 'payment-settings' });
+      return sendJson(res, 200, { ok: true, methods: paymentMethods() });
+    }
 
     if (parts[2] === 'boards' && parts.length === 3 && method === 'POST') {
       const type = body.type === 'shotgun' ? 'shotgun' : 'main';
@@ -1867,6 +1978,11 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, {
         customers: Object.values(customers), boards, collected, outstanding, signedUp,
         contests: contestRows, fantasy: fantasyRows,
+        paymentMethods: paymentMethods(),
+        paymentSettings: [1, 2].map(n => ({
+          method: getSetting('pay_method_' + n),
+          destination: getSetting('pay_dest_' + n),
+        })),
       });
     }
   }
@@ -2083,6 +2199,12 @@ const HTML = `<!DOCTYPE html>
     <div id="myList"></div>
   </div>
 
+  <!-- How to pay -->
+  <div class="card hidden" id="payCard">
+    <h2>💸 My Payments / How to Pay</h2>
+    <div id="payBody"></div>
+  </div>
+
   <!-- Contest tabs -->
   <div class="card hidden" id="tabsCard">
     <div class="row" id="tabRow">
@@ -2202,6 +2324,18 @@ const HTML = `<!DOCTYPE html>
       <h3 style="margin-top:22px">Signed-up customers</h3>
       <div id="signedUpList"></div>
 
+      <h3 style="margin-top:22px">Payment instructions (shown to customers)</h3>
+      <p class="muted">Where customers send money. Fill in the second one later if you add Cash App — leave it blank for now.</p>
+      <div class="row">
+        <div><label>Method 1</label><input id="payMethod1" placeholder="e.g. Zelle"></div>
+        <div><label>Send to</label><input id="payDest1" placeholder="email, phone, or $Cashtag"></div>
+      </div>
+      <div class="row">
+        <div><label>Method 2 (optional)</label><input id="payMethod2" placeholder="e.g. Cash App"></div>
+        <div><label>Send to</label><input id="payDest2" placeholder="$Cashtag"></div>
+      </div>
+      <button class="btn-gold" id="btnSavePaySettings">Save Payment Instructions</button>
+
       <h3 style="margin-top:22px">Payment collector</h3>
       <div id="collectorSummary"></div>
       <div id="collectorList"></div>
@@ -2213,7 +2347,7 @@ const HTML = `<!DOCTYPE html>
 <div id="toast"></div>
 
 <script>
-var state = { user: null, admin: false, adminConfigured: true, boards: [], currentBoardId: null, authMode: 'signup' };
+var state = { user: null, admin: false, adminConfigured: true, boards: [], currentBoardId: null, authMode: 'signup', payment: null };
 function $(id) { return document.getElementById(id); }
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -2285,6 +2419,7 @@ function renderWho() {
     $('fantasyCard').classList.add('hidden');
     $('boardCard').classList.add('hidden');
     $('myCard').classList.add('hidden');
+    $('payCard').classList.add('hidden');
     $('btnMyPicks').classList.add('hidden');
     $('btnLogout').classList.add('hidden');
     $('liveNote').classList.add('hidden');
@@ -2303,6 +2438,7 @@ function loadMe() {
     state.user = d.user; state.admin = d.admin; state.adminConfigured = d.adminConfigured;
     renderWho();
     if (state.user || state.admin) { loadBoards(); connectLive(); }
+    if (state.user) loadPaymentInfo();
     if (state.admin) loadCollector();
   });
 }
@@ -2492,16 +2628,76 @@ function squareTapped(b, sq) {
     api('/api/boards/' + b.id + '/claim', { method: 'POST', body: { square: sq } })
       .then(function (d) {
         renderBoard(d.board); loadBoards();
-        toast('Square is yours! Pay the house ' + money(b.price) + ' to lock it in.');
+        if (d.payment) { state.payment = d.payment; renderPayment(); }
+        toast('Square is yours! ' + payLine(b.price));
+        $('payCard').scrollIntoView({ behavior: 'smooth' });
       })
       .catch(function (e) { showErr('boardErr', e.message); loadBoards(); });
   }
 }
 
+function payLine(amount) {
+  var m = state.payment && state.payment.methods && state.payment.methods[0];
+  if (!m) return 'Pay the house ' + money(amount) + '.';
+  return 'Send ' + money(amount) + ' via ' + m.method + ' to ' + m.destination +
+    ' — put your display name in the memo.';
+}
+function copyDest(dest, btn) {
+  function done() { if (btn) { btn.textContent = 'Copied!'; setTimeout(function () { btn.textContent = 'Copy'; }, 1600); } }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(dest).then(done).catch(function () { toast(dest); });
+  } else {
+    var ta = document.createElement('textarea');
+    ta.value = dest; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done(); } catch (e) { toast(dest); }
+    document.body.removeChild(ta);
+  }
+}
+function renderPayment() {
+  var p = state.payment;
+  if (!state.user || !p) { $('payCard').classList.add('hidden'); return; }
+  $('payCard').classList.remove('hidden');
+  var html = '';
+  if (p.owed > 0) {
+    html += '<p><b>You owe: ' + money(p.owed) + '</b></p>';
+    if (p.items && p.items.length) {
+      html += '<table class="list"><tr><th>For</th><th>Amount</th></tr>' +
+        p.items.map(function (i) {
+          return '<tr><td>' + esc(i.label) + '</td><td>' + money(i.amount) + '</td></tr>';
+        }).join('') + '</table>';
+    }
+  } else {
+    html += '<p><b>You are paid up.</b> Nothing owed right now.</p>';
+  }
+  if (p.paidTotal > 0) html += '<p class="muted">Paid so far: ' + money(p.paidTotal) + '</p>';
+  if (p.methods && p.methods.length) {
+    p.methods.forEach(function (m) {
+      html += '<p style="margin-top:10px">Send via <b>' + esc(m.method) + '</b> to <b>' + esc(m.destination) + '</b> ' +
+        '<button class="btn-ghost btn-sm" data-copy="' + esc(m.destination) + '">Copy</button></p>';
+    });
+    html += '<p class="muted">' + esc(p.memoNote) + '</p>';
+  } else {
+    html += '<p class="muted">Ask the house where to send payment.</p>';
+  }
+  $('payBody').innerHTML = html;
+  Array.prototype.forEach.call($('payBody').querySelectorAll('[data-copy]'), function (b) {
+    b.addEventListener('click', function () { copyDest(b.getAttribute('data-copy'), b); });
+  });
+}
+function loadPaymentInfo() {
+  if (!state.user) { state.payment = null; renderPayment(); return; }
+  api('/api/payment-info').then(function (d) {
+    state.payment = d; renderPayment();
+  }).catch(function () {});
+}
+
 function loadMyPicks() {
   api('/api/my').then(function (d) {
     $('myCard').classList.remove('hidden');
-    $('mySummary').innerHTML = '<p><b>You owe: ' + money(d.owed) + '</b> • Paid so far: ' + money(d.paidTotal) + '</p>';
+    if (d.payment) { state.payment = d.payment; renderPayment(); }
+    $('mySummary').innerHTML = '<p><b>You owe: ' + money(d.totalOwed != null ? d.totalOwed : d.owed) +
+      '</b> (squares, contests &amp; fantasy) • Paid so far: ' + money(d.paidTotal) + '</p>' +
+      '<p class="muted">' + esc(payLine(d.totalOwed != null ? d.totalOwed : d.owed)) + '</p>';
     if (!d.picks.length) { $('myList').innerHTML = '<p class="muted">No squares yet — pick one from a board above.</p>'; return; }
     var html = '<table class="list"><tr><th>Board</th><th>Square</th><th>Price</th><th>Status</th></tr>';
     d.picks.forEach(function (p) {
@@ -2516,8 +2712,15 @@ function loadMyPicks() {
 function loadCollector() {
   if (!state.admin) return;
   api('/api/admin/collector').then(function (d) {
+    var ps = d.paymentSettings || [];
+    if (ps[0]) { $('payMethod1').value = ps[0].method; $('payDest1').value = ps[0].destination; }
+    if (ps[1]) { $('payMethod2').value = ps[1].method; $('payDest2').value = ps[1].destination; }
     $('collectorSummary').innerHTML =
       '<p><b>Collected: ' + money(d.collected) + '</b> • Still outstanding: <b>' + money(d.outstanding) + '</b></p>' +
+      ((d.paymentMethods || []).length
+        ? '<p class="muted">Customers are told to send via ' +
+          d.paymentMethods.map(function (m) { return esc(m.method) + ' to ' + esc(m.destination); }).join(' or ') + '.</p>'
+        : '<p class="muted">No payment destination set — customers see "ask the house".</p>') +
       d.boards.map(function (b) {
         return '<p class="muted">' + esc(b.title) + ': ' + b.sold + '/' + b.sellable + ' sold • collected ' +
           money(b.collected) + ' • outstanding ' + money(b.outstanding) + '</p>';
@@ -2594,8 +2797,12 @@ function connectLive() {
     } else if (d.type === 'fantasy') {
       if (!$('fantasyCard').classList.contains('hidden')) loadFantasy();
       if (state.admin) loadCollector();
+    } else if (d.type === 'payment-settings') {
+      if (state.user) loadPaymentInfo();
+      if (state.admin) loadCollector();
     } else if (d.type === 'payment' || d.type === 'board') {
       loadBoards();
+      if (state.user) loadPaymentInfo();
       if (state.admin) loadCollector();
     }
   };
@@ -2652,6 +2859,16 @@ $('btnHouseLogin').addEventListener('click', function () {
       toast('House view open.');
     })
     .catch(function (e) { showErr('houseErr', e.message); });
+});
+$('btnSavePaySettings').addEventListener('click', function () {
+  api('/api/admin/payment-settings', { method: 'POST', body: {
+    method1: $('payMethod1').value, destination1: $('payDest1').value,
+    method2: $('payMethod2').value, destination2: $('payDest2').value,
+  } }).then(function () {
+    toast('Payment instructions saved — customers see the update.');
+    loadCollector();
+    if (state.user) loadPaymentInfo();
+  }).catch(function (e) { toast(e.message); });
 });
 $('btnHouseLogout').addEventListener('click', function () {
   api('/api/admin/logout', { method: 'POST' }).then(function () {
@@ -2859,7 +3076,7 @@ function renderContest(kind, c) {
     '<p class="muted">' + money(c.entryFee) + ' entry • <b>' + money(c.pot) + ' pot</b> • ' +
     c.entries + ' entered • ' +
     (c.locked ? '🔒 Picks locked' : 'Picks lock ' + esc(fmtCT(c.lockTime))) +
-    (mine ? ' • Your ticket is in' + (mine.paid ? ' (PAID)' : ' — pay the house ' + money(c.entryFee) + ' via Cash App/Zelle') : '') +
+    (mine ? ' • Your ticket is in' + (mine.paid ? ' (PAID)' : ' — ' + payLine(c.entryFee)) : '') +
     '</p>';
   if (c.allFinal && c.standings.some(function (s) { return s.winner; })) {
     html += '<div class="winners" style="display:block"><h3>🏆 Winner takes all</h3>' +
@@ -2914,7 +3131,7 @@ function renderContest(kind, c) {
       (kind === 'pickem'
         ? 'Pick every game. You can change picks until the first kickoff.'
         : 'Tap exactly ' + c.picksRequired + ' teams against the spread. You can change picks until your earliest picked game kicks off.') +
-      ' Pay the house by Cash App/Zelle; the house marks you paid.</p>';
+      ' ' + esc(payLine(c.entryFee)) + ' The house marks you paid.</p>';
   }
   if (c.standings.length) {
     html += '<h3>Standings</h3><table class="list"><tr><th>Player</th><th>' +
@@ -2978,7 +3195,7 @@ function renderContest(kind, c) {
     if (kind === 'pickem') body.tiebreaker = Number($('pickemTb').value);
     api('/api/' + kind + '/' + c.id + '/enter', { method: 'POST', body: body })
       .then(function () {
-        toast('Ticket in! Pay the house ' + money(c.entryFee) + ' via Cash App/Zelle.');
+        toast('Ticket in! ' + payLine(c.entryFee)); loadPaymentInfo();
         loadContests(kind); if (state.admin) loadCollector();
       })
       .catch(function (e) { toast(e.message); });
@@ -3189,7 +3406,7 @@ function renderFantasy(l) {
   if (joinBtn) joinBtn.addEventListener('click', function () {
     api('/api/fantasy/' + l.id + '/join', { method: 'POST', body: { teamName: $('ffTeamName').value } })
       .then(function () {
-        toast('You\'re in! Pay the house ' + money(l.entryFee) + ' via Cash App/Zelle.');
+        toast('You\'re in! ' + payLine(l.entryFee)); loadPaymentInfo();
         loadFantasy(); if (state.admin) loadCollector();
       })
       .catch(function (e) { toast(e.message); });
