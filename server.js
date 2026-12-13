@@ -254,7 +254,9 @@ function computeWinners(board) {
       const bRow = sideNums.indexOf(topDigit);
       const fSquare = fRow * 10 + fCol;
       const bSquare = bRow * 10 + bCol;
-      const [fPay, bPay] = MAIN_PAYOUTS[s.period] || [0, 0];
+      const scale = board.price / MAIN_PRICE;
+      const [fBase, bBase] = MAIN_PAYOUTS[s.period] || [0, 0];
+      const fPay = Math.round(fBase * scale), bPay = Math.round(bBase * scale);
       entry.forward = { square: fSquare, name: winnerName(fSquare), amount: fPay, digitTop: topDigit, digitSide: sideDigit };
       entry.backward = { square: bSquare, name: winnerName(bSquare), amount: bPay, digitTop: sideDigit, digitSide: topDigit };
       entry.sameSquare = fSquare === bSquare;
@@ -262,7 +264,7 @@ function computeWinners(board) {
       const nums = JSON.parse(board.numbers);
       const digit = (Math.abs(s.score_top) + Math.abs(s.score_side)) % 10;
       const square = nums.indexOf(digit);
-      entry.shotgun = { square, name: winnerName(square), amount: SHOTGUN_PAYOUTS[s.period] || 0, digit };
+      entry.shotgun = { square, name: winnerName(square), amount: Math.round((SHOTGUN_PAYOUTS[s.period] || 0) * board.price / SHOTGUN_PRICE), digit };
     }
     winners.push(entry);
   }
@@ -291,8 +293,10 @@ function boardDetail(board, viewer) {
     numbersSide: board.numbers_side ? JSON.parse(board.numbers_side) : null,
     numbers: board.numbers ? JSON.parse(board.numbers) : null,
     periodLabels: periodLabels(board.sport),
-    payouts: board.type === 'main' ? MAIN_PAYOUTS : SHOTGUN_PAYOUTS,
-    pot: board.type === 'main' ? 2475 : 450,
+    payouts: board.type === 'main'
+      ? MAIN_PAYOUTS.map(p => [Math.round(p[0] * board.price / MAIN_PRICE), Math.round(p[1] * board.price / MAIN_PRICE)])
+      : SHOTGUN_PAYOUTS.map(p => Math.round(p * board.price / SHOTGUN_PRICE)),
+    pot: (squareCount(board) - 1) * board.price,
     sold: claims.length,
     totalSquares: squareCount(board),
     // Community visibility: everyone signed in sees WHO holds each taken
@@ -493,6 +497,975 @@ async function getSchedule(sport) {
   return { games, cached: false };
 }
 
+
+/* ---------------- Contests: Pick'em, Parlay, Fantasy ----------------
+ * Peer-to-peer pot contests. Entries go into one pot; winner(s) take
+ * the pot. The house does not bank bets or pay odds. Payments are
+ * tracked manually (Cash App / Zelle, marked paid by the house),
+ * same as squares. Schema is CREATE TABLE IF NOT EXISTS so the live
+ * database upgrades in place. */
+db.exec(`
+CREATE TABLE IF NOT EXISTS contests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL CHECK (kind IN ('pickem','parlay')),
+  title TEXT NOT NULL,
+  week_label TEXT NOT NULL DEFAULT '',
+  season_type INTEGER NOT NULL DEFAULT 2,
+  week INTEGER,
+  entry_fee INTEGER NOT NULL DEFAULT 10,
+  picks_required INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'open',
+  lock_time TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS contest_games (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  contest_id INTEGER NOT NULL REFERENCES contests(id),
+  espn_id TEXT,
+  away TEXT NOT NULL,
+  home TEXT NOT NULL,
+  start_time TEXT NOT NULL,
+  spread REAL,
+  spread_source TEXT NOT NULL DEFAULT '',
+  away_score INTEGER,
+  home_score INTEGER,
+  final INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS contest_entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  contest_id INTEGER NOT NULL REFERENCES contests(id),
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  tiebreaker INTEGER,
+  paid INTEGER NOT NULL DEFAULT 0,
+  pay_method TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  UNIQUE (contest_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS contest_picks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  entry_id INTEGER NOT NULL REFERENCES contest_entries(id),
+  game_id INTEGER NOT NULL REFERENCES contest_games(id),
+  pick TEXT NOT NULL CHECK (pick IN ('away','home')),
+  UNIQUE (entry_id, game_id)
+);
+CREATE TABLE IF NOT EXISTS fantasy_leagues (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  team_count INTEGER NOT NULL DEFAULT 8,
+  entry_fee INTEGER NOT NULL DEFAULT 25,
+  draft_note TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'joining',
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fantasy_teams (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  league_id INTEGER NOT NULL REFERENCES fantasy_leagues(id),
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  team_name TEXT NOT NULL,
+  draft_slot INTEGER,
+  paid INTEGER NOT NULL DEFAULT 0,
+  pay_method TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  UNIQUE (league_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS fantasy_picks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  league_id INTEGER NOT NULL REFERENCES fantasy_leagues(id),
+  team_id INTEGER NOT NULL REFERENCES fantasy_teams(id),
+  player_key TEXT NOT NULL,
+  player_name TEXT NOT NULL,
+  position TEXT NOT NULL,
+  nfl_team TEXT NOT NULL DEFAULT '',
+  pick_no INTEGER NOT NULL,
+  UNIQUE (league_id, player_key)
+);
+CREATE TABLE IF NOT EXISTS fantasy_lineups (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  league_id INTEGER NOT NULL REFERENCES fantasy_leagues(id),
+  team_id INTEGER NOT NULL REFERENCES fantasy_teams(id),
+  week INTEGER NOT NULL,
+  slot TEXT NOT NULL,
+  player_key TEXT NOT NULL,
+  UNIQUE (league_id, team_id, week, slot)
+);
+CREATE TABLE IF NOT EXISTS fantasy_scores (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  league_id INTEGER NOT NULL REFERENCES fantasy_leagues(id),
+  team_id INTEGER NOT NULL REFERENCES fantasy_teams(id),
+  week INTEGER NOT NULL,
+  points REAL NOT NULL,
+  UNIQUE (league_id, team_id, week)
+);
+CREATE TABLE IF NOT EXISTS fantasy_custom_players (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  league_id INTEGER NOT NULL REFERENCES fantasy_leagues(id),
+  player_name TEXT NOT NULL,
+  position TEXT NOT NULL,
+  nfl_team TEXT NOT NULL DEFAULT ''
+);
+`);
+
+const FANTASY_SLOTS = ['QB', 'RB1', 'RB2', 'WR1', 'WR2', 'TE', 'FLEX', 'K', 'DST'];
+const FANTASY_ROUNDS = 15; // 9 starters + 6 bench
+const FANTASY_POS_CAPS = { QB: 3, RB: 6, WR: 6, TE: 3, K: 2, DST: 2 };
+
+/* Fetch one NFL week from ESPN including live spreads (DraftKings via
+ * ESPN) and final scores. spread = home team's spread (negative =
+ * home favored), verified against odds.details / favorite flags. */
+async function fetchNflWeek(seasonType, week) {
+  const base = 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard';
+  let url = base;
+  if (week) url += '?seasontype=' + seasonType + '&week=' + week;
+  const data = await fetchJson(url);
+  const games = [];
+  for (const e of (data && data.events) || []) {
+    const comp = (e.competitions || [])[0] || {};
+    const teams = {};
+    for (const c of comp.competitors || []) {
+      teams[c.homeAway] = {
+        name: c.team && c.team.displayName,
+        score: c.score != null ? parseInt(c.score, 10) : null,
+      };
+    }
+    if (!teams.away || !teams.home || !teams.away.name || !teams.home.name) continue;
+    const state = e.status && e.status.type && e.status.type.state;
+    const odds = (comp.odds || [])[0] || null;
+    let spread = null, spreadSource = '';
+    if (odds && typeof odds.spread === 'number') {
+      spread = odds.spread; // home team spread
+      spreadSource = 'Live line (' + ((odds.provider && odds.provider.name) || 'ESPN') +
+        (odds.details ? ': ' + odds.details : '') + ')';
+    }
+    games.push({
+      espnId: String(e.id),
+      away: teams.away.name,
+      home: teams.home.name,
+      startTime: new Date(e.date).toISOString(),
+      spread, spreadSource,
+      awayScore: state === 'post' ? teams.away.score : null,
+      homeScore: state === 'post' ? teams.home.score : null,
+      final: state === 'post' ? 1 : 0,
+      state: state || 'pre',
+    });
+  }
+  games.sort((a, b) => a.startTime < b.startTime ? -1 : 1);
+  return {
+    seasonType: (data.season && data.season.type) || seasonType || 2,
+    week: (data.week && data.week.number) || week || null,
+    games,
+  };
+}
+
+function contestGames(contestId) {
+  return db.prepare('SELECT * FROM contest_games WHERE contest_id = ? ORDER BY start_time, id')
+    .all(contestId);
+}
+
+/* Grade a contest from stored final scores. Returns standings rows. */
+function contestStandings(contest) {
+  const games = contestGames(contest.id);
+  const byId = {};
+  for (const g of games) byId[g.id] = g;
+  const entries = db.prepare(
+    `SELECT e.*, u.display_name FROM contest_entries e
+     JOIN users u ON u.id = e.user_id WHERE e.contest_id = ?`).all(contest.id);
+  const allFinal = games.length > 0 && games.every(g => g.final);
+  // Tiebreaker game = last game to kick off (Monday night).
+  const tbGame = games.length ? games[games.length - 1] : null;
+  const tbTotal = tbGame && tbGame.final ? tbGame.away_score + tbGame.home_score : null;
+  const rows = entries.map(e => {
+    const picks = db.prepare('SELECT * FROM contest_picks WHERE entry_id = ?').all(e.id);
+    let correct = 0, covers = 0, pushes = 0, losses = 0, graded = 0;
+    const pickResults = {};
+    for (const p of picks) {
+      const g = byId[p.game_id];
+      if (!g || !g.final) { pickResults[p.game_id] = null; continue; }
+      graded++;
+      if (contest.kind === 'pickem') {
+        const winner = g.away_score > g.home_score ? 'away'
+          : g.home_score > g.away_score ? 'home' : 'tie';
+        const ok = p.pick === winner;
+        if (ok) correct++;
+        pickResults[p.game_id] = ok ? 'win' : 'loss';
+      } else {
+        // Cover: picked team's score + its spread beats the other score.
+        const pickedScore = p.pick === 'home' ? g.home_score : g.away_score;
+        const otherScore = p.pick === 'home' ? g.away_score : g.home_score;
+        const pickedSpread = p.pick === 'home' ? (g.spread || 0) : -(g.spread || 0);
+        const margin = pickedScore + pickedSpread - otherScore;
+        if (margin > 0) { covers++; pickResults[p.game_id] = 'win'; }
+        else if (margin === 0) { pushes++; pickResults[p.game_id] = 'push'; }
+        else { losses++; pickResults[p.game_id] = 'loss'; }
+      }
+    }
+    return {
+      entryId: e.id, userId: e.user_id, name: e.display_name,
+      tiebreaker: e.tiebreaker,
+      tiebreakerDiff: (tbTotal != null && e.tiebreaker != null)
+        ? Math.abs(e.tiebreaker - tbTotal) : null,
+      paid: !!e.paid, payMethod: e.pay_method,
+      correct, covers, pushes, losses, graded,
+      picks: picks.map(p => ({ gameId: p.game_id, pick: p.pick, result: pickResults[p.game_id] })),
+      perfect: contest.kind === 'parlay' && graded > 0 && losses === 0 && covers > 0,
+      winner: false, share: 0,
+    };
+  });
+  // Winner determination only once every game is final.
+  let winners = [];
+  if (allFinal && rows.length) {
+    if (contest.kind === 'pickem') {
+      const best = Math.max(...rows.map(r => r.correct));
+      let tied = rows.filter(r => r.correct === best);
+      if (tied.length > 1 && tied.every(r => r.tiebreakerDiff != null)) {
+        const bestDiff = Math.min(...tied.map(r => r.tiebreakerDiff));
+        tied = tied.filter(r => r.tiebreakerDiff === bestDiff);
+      }
+      winners = tied;
+    } else {
+      const perfect = rows.filter(r => r.perfect);
+      if (perfect.length) {
+        winners = perfect;
+      } else {
+        const bestCovers = Math.max(...rows.map(r => r.covers));
+        let tied = rows.filter(r => r.covers === bestCovers);
+        const fewestLosses = Math.min(...tied.map(r => r.losses));
+        winners = tied.filter(r => r.losses === fewestLosses);
+      }
+    }
+    const pot = rows.length * contest.entry_fee;
+    for (const w of winners) { w.winner = true; w.share = Math.round((pot / winners.length) * 100) / 100; }
+  }
+  rows.sort((a, b) => contest.kind === 'pickem'
+    ? (b.correct - a.correct) ||
+      ((a.tiebreakerDiff == null ? 9999 : a.tiebreakerDiff) -
+       (b.tiebreakerDiff == null ? 9999 : b.tiebreakerDiff))
+    : (b.covers - a.covers) || (a.losses - b.losses));
+  return { rows, allFinal, pot: rows.length * contest.entry_fee, winners: winners.map(w => w.entryId) };
+}
+
+function contestDetail(contest, viewer) {
+  const games = contestGames(contest.id);
+  const { rows, allFinal, pot } = contestStandings(contest);
+  const locked = contest.status !== 'open' ||
+    (contest.lock_time && new Date(contest.lock_time).getTime() <= Date.now());
+  const admin = viewer && viewer.admin;
+  return {
+    id: contest.id, kind: contest.kind, title: contest.title,
+    weekLabel: contest.week_label, entryFee: contest.entry_fee,
+    picksRequired: contest.picks_required, status: contest.status,
+    lockTime: contest.lock_time, locked: !!locked, allFinal, pot,
+    entries: rows.length,
+    games: games.map(g => ({
+      id: g.id, espnId: g.espn_id, away: g.away, home: g.home,
+      startTime: g.start_time, spread: g.spread, spreadSource: g.spread_source,
+      awayScore: g.away_score, homeScore: g.home_score, final: !!g.final,
+    })),
+    standings: rows.map(r => ({
+      entryId: r.entryId, name: r.name,
+      mine: !!(viewer && viewer.user && viewer.user.id === r.userId),
+      tiebreaker: r.tiebreaker, tiebreakerDiff: r.tiebreakerDiff,
+      correct: r.correct, covers: r.covers, pushes: r.pushes, losses: r.losses,
+      graded: r.graded, perfect: r.perfect, winner: r.winner, share: r.share,
+      // Picks are public once locked (community board); before lock only your own.
+      picks: (locked || admin || (viewer && viewer.user && viewer.user.id === r.userId))
+        ? r.picks : [],
+      paid: (admin || (viewer && viewer.user && viewer.user.id === r.userId)) ? r.paid : undefined,
+      payMethod: admin ? r.payMethod : undefined,
+    })),
+  };
+}
+
+/* ---- Fantasy player pool: live ESPN rosters, seed fallback ---- */
+const PLAYER_SEED = [["Joey Aguilar", "QB", "ARI"], ["Tyler Allgeier", "RB", "ARI"], ["Carson Beck", "QB", "ARI"], ["Jalen Brooks", "WR", "ARI"], ["Phillip Dorsett II", "WR", "ARI"], ["Simi Fehoko", "WR", "ARI"], ["Jerome Ford", "RB", "ARI"], ["Elijah Higgins", "TE", "ARI"], ["Evan Hull", "RB", "ARI"], ["Hunter Long", "TE", "ARI"], ["Reggie Virgil", "WR", "ARI"], ["Chad Ryland", "K", "ARI"], ["Chris Blair", "WR", "ATL"], ["Zachariah Branch", "WR", "ATL"], ["Beaux Collins", "WR", "ATL"], ["Andy Dalton", "QB", "ATL"], ["Jahan Dotson", "WR", "ATL"], ["Khalil Herbert", "RB", "ATL"], ["Austin Hooper", "TE", "ATL"], ["Daniel Jones", "QB", "ATL"], ["Jam Miller", "RB", "ATL"], ["Nick Muse", "TE", "ATL"], ["Bijan Robinson", "RB", "ATL"], ["Jake Moody", "K", "ATL"], ["Rasheen Ali", "RB", "BAL"], ["Mark Andrews", "TE", "BAL"], ["Rashod Bateman", "WR", "BAL"], ["Jacoby Brissett", "QB", "BAL"], ["Josh Cuevas", "TE", "BAL"], ["Joe Fagnano", "QB", "BAL"], ["Zay Flowers", "WR", "BAL"], ["Derrick Henry", "RB", "BAL"], ["Justice Hill", "RB", "BAL"], ["Ja'Kobi Lane", "WR", "BAL"], ["Gage Larvadain", "WR", "BAL"], ["Riley Patterson", "K", "BAL"], ["Josh Allen", "QB", "BUF"], ["Kyle Allen", "QB", "BUF"], ["Skyler Bell", "WR", "BUF"], ["Keon Coleman", "WR", "BUF"], ["James Cook III", "RB", "BUF"], ["Ray Davis", "RB", "BUF"], ["Greg Dortch", "WR", "BUF"], ["Jackson Hawes", "TE", "BUF"], ["Ty Johnson", "RB", "BUF"], ["Dalton Kincaid", "TE", "BUF"], ["DJ Moore", "WR", "BUF"], ["Tyler Bass", "K", "BUF"], ["Jonathon Brooks", "RB", "CAR"], ["Jalen Coker", "WR", "CAR"], ["Trevor Etienne", "RB", "CAR"], ["Mitchell Evans", "TE", "CAR"], ["Feleipe Franks", "TE", "CAR"], ["Chuba Hubbard", "RB", "CAR"], ["Haynes King", "QB", "CAR"], ["Tetairoa McMillan", "WR", "CAR"], ["John Metchie III", "WR", "CAR"], ["Kenny Pickett", "QB", "CAR"], ["Ja'seem Reed", "WR", "CAR"], ["Ryan Fitzgerald", "K", "CAR"], ["Salvon Ahmed", "RB", "CHI"], ["Tyson Bagent", "QB", "CHI"], ["Luther Burden III", "WR", "CHI"], ["Stephen Carlson", "TE", "CHI"], ["Qadir Ismail", "TE", "CHI"], ["Roschon Johnson", "RB", "CHI"], ["Case Keenum", "QB", "CHI"], ["Kyle Monangai", "RB", "CHI"], ["Rome Odunze", "WR", "CHI"], ["Kalif Raymond", "WR", "CHI"], ["Zavion Thomas", "WR", "CHI"], ["Cairo Santos", "K", "CHI"], ["Tahj Brooks", "RB", "CIN"], ["Chase Brown", "RB", "CIN"], ["Joe Burrow", "QB", "CIN"], ["Ja'Marr Chase", "WR", "CIN"], ["Sean Clifford", "QB", "CIN"], ["Jack Endries", "TE", "CIN"], ["Mike Gesicki", "TE", "CIN"], ["Tee Higgins", "WR", "CIN"], ["Andrei Iosivas", "WR", "CIN"], ["Dohnte Meyers", "WR", "CIN"], ["Samaje Perine", "RB", "CIN"], ["Evan McPherson", "K", "CIN"], ["Dillon Bell", "WR", "CLE"], ["Isaiah Bond", "WR", "CLE"], ["Denzel Boston", "WR", "CLE"], ["KC Concepcion", "WR", "CLE"], ["Harold Fannin Jr.", "TE", "CLE"], ["Dillon Gabriel", "QB", "CLE"], ["Taylen Green", "QB", "CLE"], ["Hassan Haskins", "RB", "CLE"], ["Quinshon Judkins", "RB", "CLE"], ["Zaire Mitchell-Paden", "TE", "CLE"], ["Dylan Sampson", "RB", "CLE"], ["Andre Szmyt", "K", "CLE"], ["Camden Brown", "WR", "DAL"], ["Jake Ferguson", "TE", "DAL"], ["Ryan Flournoy", "WR", "DAL"], ["Sam Howell", "QB", "DAL"], ["CeeDee Lamb", "WR", "DAL"], ["Kendre Miller", "RB", "DAL"], ["Jonathan Mingo", "WR", "DAL"], ["James Mitchell", "TE", "DAL"], ["Dak Prescott", "QB", "DAL"], ["Javonte Williams", "RB", "DAL"], ["Brandon Aubrey", "K", "DAL"], ["Malik Davis", "RB", "DAL"], ["Nate Adkins", "TE", "DEN"], ["Tyler Badie", "RB", "DEN"], ["Dallen Bentley", "TE", "DEN"], ["Pat Bryant", "WR", "DEN"], ["Jonah Coleman", "RB", "DEN"], ["Sam Ehlinger", "QB", "DEN"], ["Troy Franklin", "WR", "DEN"], ["RJ Harvey", "RB", "DEN"], ["Kolbe Katsis", "WR", "DEN"], ["Marvin Mims Jr.", "WR", "DEN"], ["Bo Nix", "QB", "DEN"], ["Wil Lutz", "K", "DEN"], ["DeAndre Carter", "WR", "DET"], ["Tyler Conklin", "TE", "DET"], ["Joshua Dobbs", "QB", "DET"], ["Jahmyr Gibbs", "RB", "DET"], ["Jared Goff", "QB", "DET"], ["Justin Jackson", "RB", "DET"], ["Sam LaPorta", "TE", "DET"], ["Dominic Lovett", "WR", "DET"], ["Tay Martin", "WR", "DET"], ["Isiah Pacheco", "RB", "DET"], ["Amon-Ra St. Brown", "WR", "DET"], ["Jake Bates", "K", "DET"], ["Chris Brooks", "RB", "GB"], ["Matthew Golden", "WR", "GB"], ["Josh Jacobs", "RB", "GB"], ["Kaleb Johnson", "RB", "GB"], ["Tucker Kraft", "TE", "GB"], ["Jordan Love", "QB", "GB"], ["Bo Melton", "WR", "GB"], ["Skyy Moore", "WR", "GB"], ["Coleman Owen", "WR", "GB"], ["Mark Redman", "TE", "GB"], ["Tyrod Taylor", "QB", "GB"], ["Trey Smack", "K", "GB"], ["Lewis Bond", "WR", "HOU"], ["Kayshon Boutte", "WR", "HOU"], ["Nico Collins", "WR", "HOU"], ["Emari Demercado", "RB", "HOU"], ["Marvin Harrison Jr.", "WR", "HOU"], ["Brevin Jordan", "TE", "HOU"], ["Jawhar Jordan", "RB", "HOU"], ["Marlin Klein", "TE", "HOU"], ["Woody Marks", "RB", "HOU"], ["Davis Mills", "QB", "HOU"], ["C.J. Stroud", "QB", "HOU"], ["Ka'imi Fairbairn", "K", "HOU"], ["Davon Booth", "RB", "IND"], ["Pharaoh Brown", "TE", "IND"], ["Harrison Bryant", "TE", "IND"], ["Shane Buechele", "QB", "IND"], ["Deion Burks", "WR", "IND"], ["Ashton Dulin", "WR", "IND"], ["DJ Giddens", "RB", "IND"], ["Anthony Gould", "WR", "IND"], ["Riley Leonard", "QB", "IND"], ["Seth McGowan", "RB", "IND"], ["Laquon Treadwell", "WR", "IND"], ["Spencer Shrader", "K", "IND"], ["Ameer Abdullah", "RB", "JAX"], ["LeQuint Allen Jr.", "RB", "JAX"], ["Nate Boerkircher", "TE", "JAX"], ["Josh Cameron", "WR", "JAX"], ["J.K. Dobbins", "RB", "JAX"], ["Quinn Ewers", "QB", "JAX"], ["Travis Hunter", "WR", "JAX"], ["Tanner Koziol", "TE", "JAX"], ["Trevor Lawrence", "QB", "JAX"], ["Jakobi Meyers", "WR", "JAX"], ["Brian Thomas Jr.", "WR", "JAX"], ["Cam Little", "K", "JAX"], ["Cyrus Allen", "WR", "KC"], ["Andrew Armstrong", "WR", "KC"], ["Jake Briningstool", "TE", "KC"], ["Josh Downs", "WR", "KC"], ["Justin Fields", "QB", "KC"], ["John FitzPatrick", "TE", "KC"], ["Emmett Johnson", "RB", "KC"], ["Patrick Mahomes", "QB", "KC"], ["Jaydn Ott", "RB", "KC"], ["Rashee Rice", "WR", "KC"], ["Kenneth Walker III", "RB", "KC"], ["Harrison Butker", "K", "KC"], ["Jack Bech", "WR", "LV"], ["Malik Benson", "WR", "LV"], ["Brock Bowers", "TE", "LV"], ["Roman Hemby", "RB", "LV"], ["Ashton Jeanty", "RB", "LV"], ["Dylan Laube", "RB", "LV"], ["Michael Mayer", "TE", "LV"], ["Fernando Mendoza", "QB", "LV"], ["Jalen Nailor", "WR", "LV"], ["Aidan O'Connell", "QB", "LV"], ["Deven Thompkins", "WR", "LV"], ["Matt Gay", "K", "LV"], ["Jake Browning", "QB", "LAC"], ["Derius Davis", "WR", "LAC"], ["Oronde Gadsden", "TE", "LAC"], ["Luke Grimm", "WR", "LAC"], ["Omarion Hampton", "RB", "LAC"], ["Tre' Harris", "WR", "LAC"], ["Justin Herbert", "QB", "LAC"], ["Patrick Herbert", "TE", "LAC"], ["Amar Johnson", "RB", "LAC"], ["Quentin Johnston", "WR", "LAC"], ["Jaleel McLaughlin", "RB", "LAC"], ["Cameron Dicker", "K", "LAC"], ["Tutu Atwell", "WR", "LAR"], ["Stetson Bennett IV", "QB", "LAR"], ["Blake Corum", "RB", "LAR"], ["CJ Daniels", "WR", "LAR"], ["Tyler Higbee", "TE", "LAR"], ["Max Klare", "TE", "LAR"], ["Konata Mumpfield", "WR", "LAR"], ["Brennan Presley", "WR", "LAR"], ["Ronnie Rivers", "RB", "LAR"], ["Ty Simpson", "QB", "LAR"], ["Kyren Williams", "RB", "LAR"], ["Joshua Karty", "K", "LAR"], ["Kaytron Allen", "RB", "MIA"], ["Chris Bell", "WR", "MIA"], ["Kevin Coleman Jr.", "WR", "MIA"], ["Brady Cook", "QB", "MIA"], ["Caleb Douglas", "WR", "MIA"], ["Greg Dulcich", "TE", "MIA"], ["Ollie Gordon II", "RB", "MIA"], ["Justin Joly", "TE", "MIA"], ["Kyle McCord", "QB", "MIA"], ["Jalen Reagor", "WR", "MIA"], ["Carlos Washington Jr.", "RB", "MIA"], ["Daniel Carlson", "K", "MIA"], ["Gavin Bartholomew", "TE", "MIN"], ["Max Brosmer", "QB", "MIN"], ["Kirk Cousins", "QB", "MIN"], ["Devin Culp", "TE", "MIN"], ["DeeJay Dallas", "RB", "MIN"], ["Tai Felton", "WR", "MIN"], ["Justin Jefferson", "WR", "MIN"], ["Jeshaun Jones", "WR", "MIN"], ["Aaron Jones Sr.", "RB", "MIN"], ["Jordan Mason", "RB", "MIN"], ["Myles Price", "WR", "MIN"], ["Will Reichard", "K", "MIN"], ["Efton Chism III", "WR", "NE"], ["Tommy DeVito", "QB", "NE"], ["Romeo Doubs", "WR", "NE"], ["DeMario Douglas", "WR", "NE"], ["Hunter Henry", "TE", "NE"], ["Mack Hollins", "WR", "NE"], ["Corey Kiner", "RB", "NE"], ["Lan Larison", "RB", "NE"], ["Cameron Latu", "TE", "NE"], ["Drake Maye", "QB", "NE"], ["Rhamondre Stevenson", "RB", "NE"], ["Andy Borregales", "K", "NE"], ["Barion Brown", "WR", "NO"], ["Oscar Delp", "TE", "NO"], ["Audric Estime", "RB", "NO"], ["Travis Etienne Jr.", "RB", "NO"], ["Noah Fant", "TE", "NO"], ["Alvin Kamara", "RB", "NO"], ["Bryce Lance", "WR", "NO"], ["Jalen Moreno-Cropper", "WR", "NO"], ["Chris Olave", "WR", "NO"], ["Spencer Rattler", "QB", "NO"], ["Tyler Shough", "QB", "NO"], ["Charlie Smyth", "K", "NO"], ["Dalen Cambre", "WR", "NYG"], ["Thomas Fidone II", "TE", "NYG"], ["Malachi Fields", "WR", "NYG"], ["Xavier Gipson", "WR", "NYG"], ["Jake Haener", "QB", "NYG"], ["Jalin Hyatt", "WR", "NYG"], ["Theo Johnson", "TE", "NYG"], ["Phil Mafah", "RB", "NYG"], ["J.J. McCarthy", "QB", "NYG"], ["Cam Skattebo", "RB", "NYG"], ["Tyrone Tracy Jr.", "RB", "NYG"], ["Dominic Zvada", "K", "NYG"], ["Braelon Allen", "RB", "NYJ"], ["Omar Cooper Jr.", "WR", "NYJ"], ["Isaiah Davis", "RB", "NYJ"], ["Breece Hall", "RB", "NYJ"], ["Cade Klubnik", "QB", "NYJ"], ["Will Levis", "QB", "NYJ"], ["Malik McClain", "WR", "NYJ"], ["Adonai Mitchell", "WR", "NYJ"], ["Tim Patrick", "WR", "NYJ"], ["Jeremy Ruckert", "TE", "NYJ"], ["Kenyon Sadiq", "TE", "NYJ"], ["Jason Sanders", "K", "NYJ"], ["Saquon Barkley", "RB", "PHI"], ["Tank Bigsby", "RB", "PHI"], ["Grant Calcaterra", "TE", "PHI"], ["Darius Cooper", "WR", "PHI"], ["Britain Covey", "WR", "PHI"], ["AJ Dillon", "RB", "PHI"], ["Zach Ertz", "TE", "PHI"], ["Makai Lemon", "WR", "PHI"], ["Tanner McKee", "QB", "PHI"], ["Joe Milton III", "QB", "PHI"], ["Elijah Moore", "WR", "PHI"], ["Jake Elliott", "K", "PHI"], ["Drew Allar", "QB", "PIT"], ["Germie Bernard", "WR", "PIT"], ["Rico Dowdle", "RB", "PIT"], ["Pat Freiermuth", "TE", "PIT"], ["Eli Heidenreich", "RB", "PIT"], ["Travis Homer", "RB", "PIT"], ["Will Howard", "QB", "PIT"], ["Max Hurleman", "WR", "PIT"], ["DK Metcalf", "WR", "PIT"], ["Michael Pittman Jr.", "WR", "PIT"], ["Robert Tonyan", "TE", "PIT"], ["Chris Boswell", "K", "PIT"], ["Keenan Allen", "WR", "SF"], ["Kaelon Black", "RB", "SF"], ["Brandin Cooks", "WR", "SF"], ["Jacob Cowing", "WR", "SF"], ["Mike Evans", "WR", "SF"], ["Luke Farrell", "TE", "SF"], ["Jordan James", "RB", "SF"], ["Mac Jones", "QB", "SF"], ["George Kittle", "TE", "SF"], ["Christian McCaffrey", "RB", "SF"], ["Brock Purdy", "QB", "SF"], ["Eddy Pineiro", "K", "SF"], ["AJ Barner", "TE", "SEA"], ["Zach Charbonnet", "RB", "SEA"], ["Irv Charles", "WR", "SEA"], ["Sam Darnold", "QB", "SEA"], ["Montorie Foster Jr.", "WR", "SEA"], ["Tory Horton", "WR", "SEA"], ["Velus Jones Jr.", "RB", "SEA"], ["Nick Kallerup", "TE", "SEA"], ["Cooper Kupp", "WR", "SEA"], ["Jalen Milroe", "QB", "SEA"], ["Emanuel Wilson", "RB", "SEA"], ["Jason Myers", "K", "SEA"], ["Jalon Daniels", "QB", "TB"], ["Payne Durham", "TE", "TB"], ["Emeka Egbuka", "WR", "TB"], ["Chris Godwin Jr.", "WR", "TB"], ["Ted Hurst III", "WR", "TB"], ["Bucky Irving", "RB", "TB"], ["Kameron Johnson", "WR", "TB"], ["Ko Kieft", "TE", "TB"], ["Baker Mayfield", "QB", "TB"], ["Sean Tucker", "RB", "TB"], ["Josh Williams", "RB", "TB"], ["Chase McLaughlin", "K", "TB"], ["Elic Ayomanor", "WR", "TEN"], ["Daniel Bellinger", "TE", "TEN"], ["Michael Carter", "RB", "TEN"], ["Julius Chestnut", "RB", "TEN"], ["Chimere Dike", "WR", "TEN"], ["Kylen Granson", "TE", "TEN"], ["Kalel Mullings", "RB", "TEN"], ["K.J. Osborn", "WR", "TEN"], ["Xavier Restrepo", "WR", "TEN"], ["Mitchell Trubisky", "QB", "TEN"], ["Cam Ward", "QB", "TEN"], ["Joey Slye", "K", "TEN"], ["John Bates", "TE", "WSH"], ["Jaden Bradley", "WR", "WSH"], ["Dyami Brown", "WR", "WSH"], ["Treylon Burks", "WR", "WSH"], ["Jacory Croskey-Merritt", "RB", "WSH"], ["Jayden Daniels", "QB", "WSH"], ["Nick DeGennaro", "WR", "WSH"], ["Austin Ekeler", "RB", "WSH"], ["Robert Henry Jr.", "RB", "WSH"], ["Athan Kaliakmanis", "QB", "WSH"], ["Chig Okonkwo", "TE", "WSH"], ["Drew Stevens", "K", "WSH"], ["Arizona Cardinals D/ST", "DST", "ARI"], ["Atlanta Falcons D/ST", "DST", "ATL"], ["Baltimore Ravens D/ST", "DST", "BAL"], ["Buffalo Bills D/ST", "DST", "BUF"], ["Carolina Panthers D/ST", "DST", "CAR"], ["Chicago Bears D/ST", "DST", "CHI"], ["Cincinnati Bengals D/ST", "DST", "CIN"], ["Cleveland Browns D/ST", "DST", "CLE"], ["Dallas Cowboys D/ST", "DST", "DAL"], ["Denver Broncos D/ST", "DST", "DEN"], ["Detroit Lions D/ST", "DST", "DET"], ["Green Bay Packers D/ST", "DST", "GB"], ["Houston Texans D/ST", "DST", "HOU"], ["Indianapolis Colts D/ST", "DST", "IND"], ["Jacksonville Jaguars D/ST", "DST", "JAX"], ["Kansas City Chiefs D/ST", "DST", "KC"], ["Las Vegas Raiders D/ST", "DST", "LV"], ["Los Angeles Chargers D/ST", "DST", "LAC"], ["Los Angeles Rams D/ST", "DST", "LAR"], ["Miami Dolphins D/ST", "DST", "MIA"], ["Minnesota Vikings D/ST", "DST", "MIN"], ["New England Patriots D/ST", "DST", "NE"], ["New Orleans Saints D/ST", "DST", "NO"], ["New York Giants D/ST", "DST", "NYG"], ["New York Jets D/ST", "DST", "NYJ"], ["Philadelphia Eagles D/ST", "DST", "PHI"], ["Pittsburgh Steelers D/ST", "DST", "PIT"], ["San Francisco 49ers D/ST", "DST", "SF"], ["Seattle Seahawks D/ST", "DST", "SEA"], ["Tampa Bay Buccaneers D/ST", "DST", "TB"], ["Tennessee Titans D/ST", "DST", "TEN"], ["Washington Commanders D/ST", "DST", "WSH"]];
+let playerPoolCache = null; // { at, players, source }
+async function getPlayerPool() {
+  if (playerPoolCache && Date.now() - playerPoolCache.at < 12 * 3600000) return playerPoolCache;
+  try {
+    const teamsData = await fetchJson(
+      'https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams');
+    const teams = teamsData.sports[0].leagues[0].teams.map(t => t.team);
+    const players = [];
+    for (let i = 0; i < teams.length; i += 8) {
+      const batch = teams.slice(i, i + 8).map(async t => {
+        try {
+          const d = await fetchJson(
+            'https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/' + t.id + '/roster');
+          const out = [];
+          for (const grp of d.athletes || []) {
+            for (const a of grp.items || []) {
+              let pos = (a.position && a.position.abbreviation) || '';
+              if (pos === 'PK') pos = 'K';
+              if (['QB', 'RB', 'WR', 'TE', 'K'].includes(pos)) {
+                out.push({ key: 'espn:' + a.id, name: a.displayName, position: pos, team: t.abbreviation });
+              }
+            }
+          }
+          return out;
+        } catch (e) { return []; }
+      });
+      for (const list of await Promise.all(batch)) players.push(...list);
+    }
+    for (const t of teams) {
+      players.push({ key: 'dst:' + t.abbreviation, name: t.displayName + ' D/ST', position: 'DST', team: t.abbreviation });
+    }
+    if (players.length < 200) throw new Error('roster fetch too small');
+    playerPoolCache = { at: Date.now(), players, source: 'Live ESPN rosters' };
+  } catch (e) {
+    playerPoolCache = {
+      at: Date.now(),
+      players: PLAYER_SEED.map(p => ({
+        key: 'seed:' + p[0] + '|' + p[1], name: p[0], position: p[1], team: p[2],
+      })),
+      source: 'Built-in player list (live rosters unavailable)',
+    };
+  }
+  return playerPoolCache;
+}
+
+function fantasyTeams(leagueId) {
+  return db.prepare(
+    `SELECT t.*, u.display_name FROM fantasy_teams t
+     JOIN users u ON u.id = t.user_id WHERE t.league_id = ?
+     ORDER BY COALESCE(t.draft_slot, 999), t.id`).all(leagueId);
+}
+function draftState(league) {
+  const teams = fantasyTeams(league.id).filter(t => t.draft_slot);
+  const picks = db.prepare('SELECT * FROM fantasy_picks WHERE league_id = ? ORDER BY pick_no')
+    .all(league.id);
+  const teamCount = teams.length;
+  const totalPicks = teamCount * FANTASY_ROUNDS;
+  let onClock = null, round = null;
+  if (league.status === 'drafting' && teamCount && picks.length < totalPicks) {
+    const pickNo = picks.length + 1;
+    round = Math.ceil(pickNo / teamCount);
+    const idxInRound = (pickNo - 1) % teamCount;
+    const slot = round % 2 === 1 ? idxInRound + 1 : teamCount - idxInRound;
+    onClock = teams.find(t => t.draft_slot === slot) || null;
+  }
+  return { teams, picks, onClock, round, totalPicks, done: teamCount > 0 && picks.length >= totalPicks };
+}
+/* Round-robin matchups (circle method). Returns weeks of [teamA, teamB]. */
+function roundRobin(teamIds) {
+  const ids = teamIds.slice();
+  if (ids.length % 2 === 1) ids.push(null); // bye
+  const n = ids.length;
+  const weeks = [];
+  let arr = ids.slice();
+  for (let w = 0; w < n - 1; w++) {
+    const pairs = [];
+    for (let i = 0; i < n / 2; i++) {
+      const a = arr[i], b = arr[n - 1 - i];
+      if (a != null && b != null) pairs.push([a, b]);
+    }
+    weeks.push(pairs);
+    arr = [arr[0], arr[n - 1], ...arr.slice(1, n - 1)];
+  }
+  return weeks;
+}
+function fantasyDetail(league, viewer) {
+  const admin = viewer && viewer.admin;
+  const { teams, picks, onClock, round, totalPicks, done } = draftState(league);
+  const allTeams = fantasyTeams(league.id);
+  const scores = db.prepare('SELECT * FROM fantasy_scores WHERE league_id = ?').all(league.id);
+  const scoreOf = (teamId, week) => {
+    const s = scores.find(x => x.team_id === teamId && x.week === week);
+    return s ? s.points : null;
+  };
+  const orderedIds = teams.map(t => t.id);
+  const schedule = orderedIds.length >= 2 ? roundRobin(orderedIds) : [];
+  const matchups = schedule.map((pairs, i) => ({
+    week: i + 1,
+    games: pairs.map(([a, b]) => ({
+      homeTeamId: a, awayTeamId: b,
+      homePoints: scoreOf(a, i + 1), awayPoints: scoreOf(b, i + 1),
+    })),
+  }));
+  const standings = allTeams.map(t => {
+    let wins = 0, losses = 0, ties = 0, pf = 0;
+    for (const m of matchups) {
+      for (const g of m.games) {
+        if (g.homePoints == null || g.awayPoints == null) continue;
+        if (g.homeTeamId === t.id) {
+          pf += g.homePoints;
+          if (g.homePoints > g.awayPoints) wins++;
+          else if (g.homePoints < g.awayPoints) losses++;
+          else ties++;
+        } else if (g.awayTeamId === t.id) {
+          pf += g.awayPoints;
+          if (g.awayPoints > g.homePoints) wins++;
+          else if (g.awayPoints < g.homePoints) losses++;
+          else ties++;
+        }
+      }
+    }
+    return { teamId: t.id, wins, losses, ties, pointsFor: Math.round(pf * 100) / 100 };
+  }).sort((a, b) => (b.wins - a.wins) || (b.pointsFor - a.pointsFor));
+  const myTeam = viewer && viewer.user
+    ? allTeams.find(t => t.user_id === viewer.user.id) : null;
+  return {
+    id: league.id, name: league.name, teamCount: league.team_count,
+    entryFee: league.entry_fee, draftNote: league.draft_note,
+    status: league.status, pot: allTeams.length * league.entry_fee,
+    slots: FANTASY_SLOTS, rounds: FANTASY_ROUNDS,
+    teams: allTeams.map(t => ({
+      id: t.id, teamName: t.team_name, owner: t.display_name,
+      draftSlot: t.draft_slot,
+      mine: !!(viewer && viewer.user && viewer.user.id === t.user_id),
+      paid: (admin || (viewer && viewer.user && viewer.user.id === t.user_id)) ? !!t.paid : undefined,
+      payMethod: admin ? t.pay_method : undefined,
+      roster: picks.filter(p => p.team_id === t.id).map(p => ({
+        key: p.player_key, name: p.player_name, position: p.position,
+        team: p.nfl_team, pickNo: p.pick_no,
+      })),
+    })),
+    draft: {
+      onClockTeamId: onClock ? onClock.id : null,
+      onClockName: onClock ? onClock.team_name : null,
+      round, pickNo: picks.length + 1, totalPicks, done,
+      recentPicks: picks.slice(-12).reverse().map(p => {
+        const t = allTeams.find(x => x.id === p.team_id);
+        return { pickNo: p.pick_no, teamName: t ? t.team_name : '',
+                 playerName: p.player_name, position: p.position, team: p.nfl_team };
+      }),
+    },
+    myTeamId: myTeam ? myTeam.id : null,
+    matchups, standings,
+  };
+}
+
+async function handleContests(req, res, url, parts, body, user, admin) {
+  const method = req.method;
+  const isContestPath = ['pickem', 'parlay', 'fantasy'].includes(parts[1]) ||
+    (parts[1] === 'admin' && ['pickem', 'parlay', 'fantasy'].includes(parts[2]));
+  if (!isContestPath) return false;
+  const adminPath = parts[1] === 'admin';
+  const kind = adminPath ? parts[2] : parts[1];
+  const rest = adminPath ? parts.slice(3) : parts.slice(2);
+  if (adminPath && !admin) { sendJson(res, 401, { error: 'House sign-in required.' }); return true; }
+  if (!adminPath && !user && !admin) { sendJson(res, 401, { error: 'Sign in first.' }); return true; }
+
+  /* ---------- Pick'em & Parlay ---------- */
+  if (kind === 'pickem' || kind === 'parlay') {
+    if (!adminPath && rest.length === 0 && method === 'GET') {
+      const contests = db.prepare(
+        'SELECT * FROM contests WHERE kind = ? ORDER BY id DESC').all(kind);
+      sendJson(res, 200, { contests: contests.map(c => contestDetail(c, { user, admin })) });
+      return true;
+    }
+    if (adminPath && rest.length === 0 && method === 'POST') {
+      const entryFee = Math.max(0, parseInt(body.entryFee, 10) || 10);
+      let picksRequired = 0;
+      if (kind === 'parlay') {
+        picksRequired = Math.min(5, Math.max(3, parseInt(body.picksRequired, 10) || 3));
+      }
+      let games, weekLabel, seasonType = 2, week = null;
+      if (Array.isArray(body.games) && body.games.length) {
+        // Manual games (house-set lines) — also the fallback if ESPN is down.
+        games = body.games.map(g => ({
+          espnId: g.espnId || null,
+          away: cleanText(g.away, 60), home: cleanText(g.home, 60),
+          startTime: new Date(g.startTime).toISOString(),
+          spread: g.spread != null && g.spread !== '' ? Number(g.spread) : null,
+          spreadSource: g.spread != null && g.spread !== '' ? 'House-set line' : '',
+          awayScore: null, homeScore: null, final: 0, state: 'pre',
+        })).filter(g => g.away && g.home && !isNaN(new Date(g.startTime).getTime()));
+        weekLabel = cleanText(body.weekLabel, 40) || 'Custom slate';
+      } else {
+        const wantWeek = parseInt(body.week, 10) || null;
+        seasonType = parseInt(body.seasonType, 10) || 2;
+        let fetched;
+        try { fetched = await fetchNflWeek(seasonType, wantWeek); }
+        catch (e) {
+          sendJson(res, 502, { error: 'Could not load NFL games from ESPN right now. Try again in a minute.' });
+          return true;
+        }
+        seasonType = fetched.seasonType; week = fetched.week;
+        const now = Date.now();
+        games = fetched.games.filter(g => new Date(g.startTime).getTime() > now);
+        weekLabel = (seasonType === 3
+          ? ['Wild Card', 'Divisional Round', 'Conference Championship', 'Super Bowl'][week - 1] || 'Playoffs'
+          : 'Week ' + week);
+      }
+      if (!games.length) {
+        sendJson(res, 400, { error: 'No upcoming games found for that week.' });
+        return true;
+      }
+      if (kind === 'parlay' && games.length < picksRequired) {
+        sendJson(res, 400, { error: 'Not enough games for a ' + picksRequired + '-pick parlay.' });
+        return true;
+      }
+      games.sort((a, b) => a.startTime < b.startTime ? -1 : 1);
+      const title = cleanText(body.title, 80) ||
+        (kind === 'pickem' ? 'Pick\'em Ticket — ' + weekLabel
+                           : picksRequired + '-Pick Parlay Contest — ' + weekLabel);
+      const info = db.prepare(
+        `INSERT INTO contests (kind, title, week_label, season_type, week, entry_fee,
+                               picks_required, status, lock_time, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`)
+        .run(kind, title, weekLabel, seasonType, week, entryFee, picksRequired,
+             games[0].startTime, Date.now());
+      const contestId = Number(info.lastInsertRowid);
+      const ins = db.prepare(
+        `INSERT INTO contest_games (contest_id, espn_id, away, home, start_time,
+                                    spread, spread_source, away_score, home_score, final)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      for (const g of games) {
+        ins.run(contestId, g.espnId, g.away, g.home, g.startTime, g.spread,
+                g.spreadSource, g.awayScore, g.homeScore, g.final);
+      }
+      broadcast({ type: 'contest', kind, contestId });
+      const contest = db.prepare('SELECT * FROM contests WHERE id = ?').get(contestId);
+      sendJson(res, 201, { ok: true, contest: contestDetail(contest, { user, admin }) });
+      return true;
+    }
+
+    const contestId = parseInt(rest[0], 10);
+    const contest = Number.isInteger(contestId)
+      ? db.prepare('SELECT * FROM contests WHERE id = ? AND kind = ?').get(contestId, kind)
+      : null;
+    if (!contest) { sendJson(res, 404, { error: 'Contest not found.' }); return true; }
+    const action = rest[1];
+
+    if (!adminPath && rest.length === 1 && method === 'GET') {
+      sendJson(res, 200, { contest: contestDetail(contest, { user, admin }) });
+      return true;
+    }
+
+    if (!adminPath && action === 'enter' && method === 'POST') {
+      if (!user) { sendJson(res, 401, { error: 'Sign up or sign in to enter.' }); return true; }
+      const games = contestGames(contest.id);
+      const byId = {}; for (const g of games) byId[g.id] = g;
+      const picks = Array.isArray(body.picks) ? body.picks : [];
+      const clean = [];
+      const seenGames = new Set();
+      for (const p of picks) {
+        const gid = parseInt(p.gameId, 10);
+        if (!byId[gid] || seenGames.has(gid)) continue;
+        if (p.pick !== 'away' && p.pick !== 'home') continue;
+        seenGames.add(gid);
+        clean.push({ gameId: gid, pick: p.pick });
+      }
+      if (kind === 'pickem' && clean.length !== games.length) {
+        sendJson(res, 400, { error: 'Pick a winner for every game (' + games.length + ' games).' });
+        return true;
+      }
+      if (kind === 'parlay' && clean.length !== contest.picks_required) {
+        sendJson(res, 400, { error: 'Pick exactly ' + contest.picks_required + ' teams against the spread.' });
+        return true;
+      }
+      // Lock rules: pick'em locks at first kickoff of the slate;
+      // parlay locks at the earliest kickoff among your picked games.
+      const now = Date.now();
+      if (contest.status !== 'open') {
+        sendJson(res, 409, { error: 'This contest is locked.' }); return true;
+      }
+      if (kind === 'pickem') {
+        if (contest.lock_time && new Date(contest.lock_time).getTime() <= now) {
+          sendJson(res, 409, { error: 'Picks locked at first kickoff.' }); return true;
+        }
+      } else {
+        const earliest = Math.min(...clean.map(p => new Date(byId[p.gameId].start_time).getTime()));
+        if (earliest <= now) {
+          sendJson(res, 409, { error: 'One of your picked games has already kicked off.' });
+          return true;
+        }
+      }
+      let tiebreaker = null;
+      if (kind === 'pickem') {
+        tiebreaker = parseInt(body.tiebreaker, 10);
+        if (!Number.isInteger(tiebreaker) || tiebreaker < 0 || tiebreaker > 200) {
+          sendJson(res, 400, { error: 'Enter your Monday-night total-points tiebreaker.' });
+          return true;
+        }
+      }
+      const existing = db.prepare(
+        'SELECT * FROM contest_entries WHERE contest_id = ? AND user_id = ?')
+        .get(contest.id, user.id);
+      let entryId;
+      if (existing) {
+        entryId = existing.id;
+        db.prepare('UPDATE contest_entries SET tiebreaker = ? WHERE id = ?')
+          .run(tiebreaker, entryId);
+        db.prepare('DELETE FROM contest_picks WHERE entry_id = ?').run(entryId);
+      } else {
+        const info = db.prepare(
+          `INSERT INTO contest_entries (contest_id, user_id, tiebreaker, created_at)
+           VALUES (?, ?, ?, ?)`).run(contest.id, user.id, tiebreaker, now);
+        entryId = Number(info.lastInsertRowid);
+      }
+      const ins = db.prepare(
+        'INSERT INTO contest_picks (entry_id, game_id, pick) VALUES (?, ?, ?)');
+      for (const p of clean) ins.run(entryId, p.gameId, p.pick);
+      broadcast({ type: 'contest', kind, contestId: contest.id });
+      sendJson(res, existing ? 200 : 201,
+        { ok: true, contest: contestDetail(contest, { user, admin }) });
+      return true;
+    }
+
+    if (adminPath && action === 'score' && method === 'POST') {
+      const gameId = parseInt(body.gameId, 10);
+      const game = db.prepare(
+        'SELECT * FROM contest_games WHERE id = ? AND contest_id = ?').get(gameId, contest.id);
+      if (!game) { sendJson(res, 404, { error: 'Game not found.' }); return true; }
+      const awayScore = parseInt(body.awayScore, 10);
+      const homeScore = parseInt(body.homeScore, 10);
+      if (!Number.isInteger(awayScore) || !Number.isInteger(homeScore) ||
+          awayScore < 0 || homeScore < 0 || awayScore > 200 || homeScore > 200) {
+        sendJson(res, 400, { error: 'Enter valid final scores.' }); return true;
+      }
+      db.prepare(
+        'UPDATE contest_games SET away_score = ?, home_score = ?, final = 1 WHERE id = ?')
+        .run(awayScore, homeScore, gameId);
+      broadcast({ type: 'contest', kind, contestId: contest.id });
+      sendJson(res, 200, { ok: true, contest: contestDetail(contest, { user, admin }) });
+      return true;
+    }
+
+    if (adminPath && action === 'pull-finals' && method === 'POST') {
+      if (!contest.week) {
+        sendJson(res, 400, { error: 'Custom slate — enter final scores manually.' });
+        return true;
+      }
+      let fetched;
+      try { fetched = await fetchNflWeek(contest.season_type, contest.week); }
+      catch (e) {
+        sendJson(res, 502, { error: 'Could not reach ESPN. Enter scores manually.' });
+        return true;
+      }
+      const byEspn = {};
+      for (const g of fetched.games) byEspn[g.espnId] = g;
+      let updated = 0;
+      for (const g of contestGames(contest.id)) {
+        const f = g.espn_id && byEspn[g.espn_id];
+        if (f && f.final) {
+          db.prepare(
+            'UPDATE contest_games SET away_score = ?, home_score = ?, final = 1 WHERE id = ?')
+            .run(f.awayScore, f.homeScore, g.id);
+          updated++;
+        }
+      }
+      broadcast({ type: 'contest', kind, contestId: contest.id });
+      sendJson(res, 200, { ok: true, updated, contest: contestDetail(contest, { user, admin }) });
+      return true;
+    }
+
+    if (adminPath && action === 'spread' && method === 'POST') {
+      const gameId = parseInt(body.gameId, 10);
+      const game = db.prepare(
+        'SELECT * FROM contest_games WHERE id = ? AND contest_id = ?').get(gameId, contest.id);
+      if (!game) { sendJson(res, 404, { error: 'Game not found.' }); return true; }
+      const spread = Number(body.spread);
+      if (!Number.isFinite(spread) || Math.abs(spread) > 60) {
+        sendJson(res, 400, { error: 'Enter a valid home-team spread (e.g. -3.5 or +7).' });
+        return true;
+      }
+      db.prepare(
+        "UPDATE contest_games SET spread = ?, spread_source = 'House-set line' WHERE id = ?")
+        .run(spread, gameId);
+      broadcast({ type: 'contest', kind, contestId: contest.id });
+      sendJson(res, 200, { ok: true, contest: contestDetail(contest, { user, admin }) });
+      return true;
+    }
+
+    if (adminPath && action === 'payment' && method === 'POST') {
+      const entryId = parseInt(body.entryId, 10);
+      const entry = db.prepare(
+        'SELECT * FROM contest_entries WHERE id = ? AND contest_id = ?').get(entryId, contest.id);
+      if (!entry) { sendJson(res, 404, { error: 'Entry not found.' }); return true; }
+      const paid = body.paid ? 1 : 0;
+      const methodNote = cleanText(body.method, 30);
+      if (paid && /^cash$/i.test(methodNote)) {
+        sendJson(res, 400, { error: 'Cash is not accepted. Use Cash App, Zelle, or another electronic method.' });
+        return true;
+      }
+      db.prepare('UPDATE contest_entries SET paid = ?, pay_method = ? WHERE id = ?')
+        .run(paid, paid ? methodNote : '', entryId);
+      broadcast({ type: 'contest', kind, contestId: contest.id });
+      sendJson(res, 200, { ok: true, contest: contestDetail(contest, { user, admin }) });
+      return true;
+    }
+
+    if (adminPath && (action === 'lock' || action === 'reopen' || action === 'delete') && method === 'POST') {
+      if (action === 'delete') {
+        const entries = db.prepare('SELECT id FROM contest_entries WHERE contest_id = ?').all(contest.id);
+        for (const e of entries) db.prepare('DELETE FROM contest_picks WHERE entry_id = ?').run(e.id);
+        db.prepare('DELETE FROM contest_entries WHERE contest_id = ?').run(contest.id);
+        db.prepare('DELETE FROM contest_games WHERE contest_id = ?').run(contest.id);
+        db.prepare('DELETE FROM contests WHERE id = ?').run(contest.id);
+      } else {
+        db.prepare('UPDATE contests SET status = ? WHERE id = ?')
+          .run(action === 'lock' ? 'locked' : 'open', contest.id);
+      }
+      broadcast({ type: 'contest', kind, contestId: contest.id });
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+
+    sendJson(res, 404, { error: 'Not found.' });
+    return true;
+  }
+
+  /* ---------- Fantasy league ---------- */
+  if (kind === 'fantasy') {
+    if (!adminPath && rest[0] === 'players' && method === 'GET') {
+      const pool = await getPlayerPool();
+      const leagueId = parseInt(url.searchParams.get('leagueId'), 10);
+      let players = pool.players;
+      let drafted = new Set();
+      if (Number.isInteger(leagueId)) {
+        drafted = new Set(db.prepare(
+          'SELECT player_key FROM fantasy_picks WHERE league_id = ?')
+          .all(leagueId).map(r => r.player_key));
+        const custom = db.prepare(
+          'SELECT * FROM fantasy_custom_players WHERE league_id = ?').all(leagueId);
+        players = players.concat(custom.map(c => ({
+          key: 'custom:' + c.id, name: c.player_name, position: c.position, team: c.nfl_team,
+        })));
+      }
+      const q = String(url.searchParams.get('q') || '').toLowerCase();
+      const pos = String(url.searchParams.get('pos') || '').toUpperCase();
+      const out = players
+        .filter(p => !drafted.has(p.key))
+        .filter(p => !pos || p.position === pos)
+        .filter(p => !q || p.name.toLowerCase().includes(q))
+        .slice(0, 120);
+      sendJson(res, 200, { players: out, source: pool.source, total: players.length });
+      return true;
+    }
+    if (!adminPath && rest.length === 0 && method === 'GET') {
+      const leagues = db.prepare('SELECT * FROM fantasy_leagues ORDER BY id DESC').all();
+      sendJson(res, 200, { leagues: leagues.map(l => fantasyDetail(l, { user, admin })) });
+      return true;
+    }
+    if (adminPath && rest.length === 0 && method === 'POST') {
+      const name = cleanText(body.name, 60) || 'Cream City Fantasy League';
+      const teamCount = Math.min(16, Math.max(4, parseInt(body.teamCount, 10) || 8));
+      const entryFee = Math.max(0, parseInt(body.entryFee, 10) || 25);
+      const info = db.prepare(
+        `INSERT INTO fantasy_leagues (name, team_count, entry_fee, draft_note, status, created_at)
+         VALUES (?, ?, ?, ?, 'joining', ?)`)
+        .run(name, teamCount, entryFee, cleanText(body.draftNote, 120), Date.now());
+      const league = db.prepare('SELECT * FROM fantasy_leagues WHERE id = ?')
+        .get(Number(info.lastInsertRowid));
+      broadcast({ type: 'fantasy', leagueId: league.id });
+      sendJson(res, 201, { ok: true, league: fantasyDetail(league, { user, admin }) });
+      return true;
+    }
+
+    const leagueId = parseInt(rest[0], 10);
+    const league = Number.isInteger(leagueId)
+      ? db.prepare('SELECT * FROM fantasy_leagues WHERE id = ?').get(leagueId) : null;
+    if (!league) { sendJson(res, 404, { error: 'League not found.' }); return true; }
+    const action = rest[1];
+
+    if (!adminPath && rest.length === 1 && method === 'GET') {
+      sendJson(res, 200, { league: fantasyDetail(league, { user, admin }) });
+      return true;
+    }
+    if (!adminPath && action === 'join' && method === 'POST') {
+      if (!user) { sendJson(res, 401, { error: 'Sign up or sign in to join.' }); return true; }
+      if (league.status !== 'joining') {
+        sendJson(res, 409, { error: 'This league is no longer taking teams.' }); return true;
+      }
+      const teamName = cleanText(body.teamName, 40);
+      if (!teamName) { sendJson(res, 400, { error: 'Enter your team name.' }); return true; }
+      const existing = db.prepare(
+        'SELECT * FROM fantasy_teams WHERE league_id = ? AND user_id = ?').get(league.id, user.id);
+      if (existing) { sendJson(res, 409, { error: 'You already have a team in this league.' }); return true; }
+      const count = db.prepare('SELECT COUNT(*) AS n FROM fantasy_teams WHERE league_id = ?')
+        .get(league.id).n;
+      if (count >= league.team_count) {
+        sendJson(res, 409, { error: 'This league is full.' }); return true;
+      }
+      db.prepare(
+        `INSERT INTO fantasy_teams (league_id, user_id, team_name, created_at)
+         VALUES (?, ?, ?, ?)`).run(league.id, user.id, teamName, Date.now());
+      broadcast({ type: 'fantasy', leagueId: league.id });
+      sendJson(res, 201, { ok: true, league: fantasyDetail(league, { user, admin }) });
+      return true;
+    }
+    if (adminPath && action === 'start-draft' && method === 'POST') {
+      const teams = fantasyTeams(league.id);
+      if (teams.length < 4) {
+        sendJson(res, 400, { error: 'Need at least 4 teams to draft (have ' + teams.length + ').' });
+        return true;
+      }
+      if (league.status === 'drafting' || league.status === 'active') {
+        sendJson(res, 409, { error: 'Draft already started.' }); return true;
+      }
+      // Randomize draft order unless admin asks to keep join order.
+      const order = teams.slice();
+      if (!body.keepOrder) {
+        for (let i = order.length - 1; i > 0; i--) {
+          const j = crypto.randomInt(0, i + 1);
+          [order[i], order[j]] = [order[j], order[i]];
+        }
+      }
+      order.forEach((t, i) =>
+        db.prepare('UPDATE fantasy_teams SET draft_slot = ? WHERE id = ?').run(i + 1, t.id));
+      db.prepare("UPDATE fantasy_leagues SET status = 'drafting' WHERE id = ?").run(league.id);
+      broadcast({ type: 'fantasy', leagueId: league.id });
+      const fresh = db.prepare('SELECT * FROM fantasy_leagues WHERE id = ?').get(league.id);
+      sendJson(res, 200, { ok: true, league: fantasyDetail(fresh, { user, admin }) });
+      return true;
+    }
+    if (!adminPath && action === 'draft-pick' && method === 'POST') {
+      const { teams, picks, onClock, done } = draftState(league);
+      if (league.status !== 'drafting' || !onClock) {
+        sendJson(res, 409, { error: 'Draft is not running.' }); return true;
+      }
+      const isOnClockUser = user && onClock.user_id === user.id;
+      if (!isOnClockUser && !admin) {
+        sendJson(res, 403, { error: onClock.team_name + ' is on the clock.' }); return true;
+      }
+      const key = cleanText(body.playerKey, 80);
+      const pool = await getPlayerPool();
+      let player = pool.players.find(p => p.key === key);
+      if (!player && key.startsWith('custom:')) {
+        const c = db.prepare('SELECT * FROM fantasy_custom_players WHERE id = ? AND league_id = ?')
+          .get(parseInt(key.slice(7), 10), league.id);
+        if (c) player = { key, name: c.player_name, position: c.position, team: c.nfl_team };
+      }
+      if (!player) { sendJson(res, 400, { error: 'Player not in the pool.' }); return true; }
+      const taken = db.prepare(
+        'SELECT id FROM fantasy_picks WHERE league_id = ? AND player_key = ?')
+        .get(league.id, key);
+      if (taken) { sendJson(res, 409, { error: player.name + ' is already drafted.' }); return true; }
+      const myPicks = picks.filter(p => p.team_id === onClock.id);
+      const posCount = myPicks.filter(p => p.position === player.position).length;
+      if (posCount >= (FANTASY_POS_CAPS[player.position] || 6)) {
+        sendJson(res, 400, { error: 'Roster limit reached at ' + player.position + '.' });
+        return true;
+      }
+      db.prepare(
+        `INSERT INTO fantasy_picks (league_id, team_id, player_key, player_name,
+                                    position, nfl_team, pick_no)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(league.id, onClock.id, player.key, player.name, player.position,
+             player.team, picks.length + 1);
+      const after = draftState(league);
+      if (after.done) {
+        db.prepare("UPDATE fantasy_leagues SET status = 'active' WHERE id = ?").run(league.id);
+      }
+      broadcast({ type: 'fantasy', leagueId: league.id });
+      const fresh = db.prepare('SELECT * FROM fantasy_leagues WHERE id = ?').get(league.id);
+      sendJson(res, 201, { ok: true, league: fantasyDetail(fresh, { user, admin }) });
+      return true;
+    }
+    if (!adminPath && action === 'lineup' && method === 'GET') {
+      const week = Math.max(1, parseInt(url.searchParams.get('week'), 10) || 1);
+      const myTeam = user ? db.prepare(
+        'SELECT * FROM fantasy_teams WHERE league_id = ? AND user_id = ?').get(league.id, user.id)
+        : null;
+      const rows = myTeam ? db.prepare(
+        'SELECT slot, player_key FROM fantasy_lineups WHERE league_id = ? AND team_id = ? AND week = ?')
+        .all(league.id, myTeam.id, week) : [];
+      sendJson(res, 200, { week, lineup: rows });
+      return true;
+    }
+    if (!adminPath && action === 'lineup' && method === 'POST') {
+      if (!user) { sendJson(res, 401, { error: 'Sign in first.' }); return true; }
+      const myTeam = db.prepare(
+        'SELECT * FROM fantasy_teams WHERE league_id = ? AND user_id = ?').get(league.id, user.id);
+      if (!myTeam) { sendJson(res, 403, { error: 'You do not have a team in this league.' }); return true; }
+      const week = Math.max(1, Math.min(20, parseInt(body.week, 10) || 1));
+      const lineup = body.lineup && typeof body.lineup === 'object' ? body.lineup : {};
+      const roster = db.prepare(
+        'SELECT * FROM fantasy_picks WHERE league_id = ? AND team_id = ?').all(league.id, myTeam.id);
+      const byKey = {}; for (const p of roster) byKey[p.player_key] = p;
+      const eligible = slot => pos =>
+        slot === 'FLEX' ? ['RB', 'WR', 'TE'].includes(pos)
+        : slot.startsWith('RB') ? pos === 'RB'
+        : slot.startsWith('WR') ? pos === 'WR'
+        : pos === slot;
+      const used = new Set();
+      const clean = [];
+      for (const slot of FANTASY_SLOTS) {
+        const key = lineup[slot];
+        if (!key) continue;
+        const p = byKey[key];
+        if (!p) { sendJson(res, 400, { error: 'That player is not on your roster.' }); return true; }
+        if (used.has(key)) { sendJson(res, 400, { error: 'A player can only start in one slot.' }); return true; }
+        if (!eligible(slot)(p.position)) {
+          sendJson(res, 400, { error: p.player_name + ' (' + p.position + ') cannot play ' + slot + '.' });
+          return true;
+        }
+        used.add(key);
+        clean.push({ slot, key });
+      }
+      db.prepare('DELETE FROM fantasy_lineups WHERE league_id = ? AND team_id = ? AND week = ?')
+        .run(league.id, myTeam.id, week);
+      const ins = db.prepare(
+        'INSERT INTO fantasy_lineups (league_id, team_id, week, slot, player_key) VALUES (?, ?, ?, ?, ?)');
+      for (const c of clean) ins.run(league.id, myTeam.id, week, c.slot, c.key);
+      sendJson(res, 200, { ok: true, week, starters: clean.length });
+      return true;
+    }
+    if (adminPath && action === 'score' && method === 'POST') {
+      // Weekly team points are entered by the house (from whatever
+      // scoring source the league uses); standings/matchups compute here.
+      const teamId = parseInt(body.teamId, 10);
+      const week = Math.max(1, Math.min(20, parseInt(body.week, 10) || 1));
+      const points = Number(body.points);
+      const team = db.prepare(
+        'SELECT * FROM fantasy_teams WHERE id = ? AND league_id = ?').get(teamId, league.id);
+      if (!team || !Number.isFinite(points) || points < 0 || points > 1000) {
+        sendJson(res, 400, { error: 'Pick a team and enter valid points.' }); return true;
+      }
+      db.prepare(
+        `INSERT INTO fantasy_scores (league_id, team_id, week, points) VALUES (?, ?, ?, ?)
+         ON CONFLICT(league_id, team_id, week) DO UPDATE SET points = excluded.points`)
+        .run(league.id, teamId, week, points);
+      broadcast({ type: 'fantasy', leagueId: league.id });
+      sendJson(res, 200, { ok: true, league: fantasyDetail(league, { user, admin }) });
+      return true;
+    }
+    if (adminPath && action === 'add-player' && method === 'POST') {
+      const name = cleanText(body.name, 60);
+      const position = String(body.position || '').toUpperCase();
+      if (!name || !['QB', 'RB', 'WR', 'TE', 'K', 'DST'].includes(position)) {
+        sendJson(res, 400, { error: 'Enter a player name and position.' }); return true;
+      }
+      db.prepare(
+        'INSERT INTO fantasy_custom_players (league_id, player_name, position, nfl_team) VALUES (?, ?, ?, ?)')
+        .run(league.id, name, position, cleanText(body.team, 10).toUpperCase());
+      sendJson(res, 201, { ok: true });
+      return true;
+    }
+    if (adminPath && action === 'payment' && method === 'POST') {
+      const teamId = parseInt(body.teamId, 10);
+      const team = db.prepare(
+        'SELECT * FROM fantasy_teams WHERE id = ? AND league_id = ?').get(teamId, league.id);
+      if (!team) { sendJson(res, 404, { error: 'Team not found.' }); return true; }
+      const paid = body.paid ? 1 : 0;
+      const methodNote = cleanText(body.method, 30);
+      if (paid && /^cash$/i.test(methodNote)) {
+        sendJson(res, 400, { error: 'Cash is not accepted. Use Cash App, Zelle, or another electronic method.' });
+        return true;
+      }
+      db.prepare('UPDATE fantasy_teams SET paid = ?, pay_method = ? WHERE id = ?')
+        .run(paid, paid ? methodNote : '', teamId);
+      broadcast({ type: 'fantasy', leagueId: league.id });
+      sendJson(res, 200, { ok: true, league: fantasyDetail(league, { user, admin }) });
+      return true;
+    }
+    if (adminPath && action === 'delete' && method === 'POST') {
+      for (const t of ['fantasy_lineups', 'fantasy_scores', 'fantasy_picks',
+                       'fantasy_custom_players', 'fantasy_teams']) {
+        db.prepare('DELETE FROM ' + t + ' WHERE league_id = ?').run(league.id);
+      }
+      db.prepare('DELETE FROM fantasy_leagues WHERE id = ?').run(league.id);
+      broadcast({ type: 'fantasy', leagueId: league.id });
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+    sendJson(res, 404, { error: 'Not found.' });
+    return true;
+  }
+  return false;
+}
+
+
 /* Seed two starter boards on first run so the home screen is not empty. */
 (function seed() {
   const n = db.prepare('SELECT COUNT(*) AS n FROM boards').get().n;
@@ -668,6 +1641,9 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  /* ---- Contests: pick'em / parlay / fantasy ---- */
+  if (await handleContests(req, res, url, parts, body, user, admin)) return;
+
   /* ---- Admin / house ---- */
   if (parts[1] === 'admin') {
     if (parts[2] === 'setup' && method === 'POST') {
@@ -695,8 +1671,12 @@ async function handleApi(req, res, url) {
     if (parts[2] === 'boards' && parts.length === 3 && method === 'POST') {
       const type = body.type === 'shotgun' ? 'shotgun' : 'main';
       const sport = SPORTS[body.sport] ? body.sport : 'football';
+      let price = parseInt(body.price, 10);
+      if (!Number.isInteger(price)) price = type === 'main' ? MAIN_PRICE : SHOTGUN_PRICE;
+      if (price < 5) return sendJson(res, 400, { error: 'Lowest square is $5.' });
+      if (price > 1000) return sendJson(res, 400, { error: 'Square price is too high.' });
       const title = cleanText(body.title, 80) ||
-        (type === 'main' ? 'Main Board — $25 Squares' : 'Shotgun Board — $50 Squares');
+        (type === 'main' ? 'Main Board — $' + price + ' Squares' : 'Shotgun Board — $' + price + ' Squares');
       const teamTop = cleanText(body.teamTop, 40);
       const teamSide = cleanText(body.teamSide, 40);
       let gameTime = null;
@@ -711,7 +1691,7 @@ async function handleApi(req, res, url) {
         `INSERT INTO boards (type, title, sport, team_top, team_side, price, house_square, game_time, game_label, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(type, title, sport, teamTop, teamSide,
-             type === 'main' ? MAIN_PRICE : SHOTGUN_PRICE, houseSquare, gameTime, gameLabel, Date.now());
+             price, houseSquare, gameTime, gameLabel, Date.now());
       const board = db.prepare('SELECT * FROM boards WHERE id = ?').get(Number(info.lastInsertRowid));
       broadcast({ type: 'board', boardId: board.id });
       return sendJson(res, 201, { ok: true, board: boardDetail(board, { user, admin }) });
@@ -862,8 +1842,31 @@ async function handleApi(req, res, url) {
           userId: u.id, email: u.email, displayName: u.display_name,
           createdAt: u.created_at, squares: u.squares,
         }));
+      const contestRows = db.prepare(
+        `SELECT c.id, c.kind, c.title, c.entry_fee,
+                COUNT(e.id) AS entries,
+                COALESCE(SUM(CASE WHEN e.paid = 1 THEN 1 ELSE 0 END), 0) AS paid_count
+         FROM contests c LEFT JOIN contest_entries e ON e.contest_id = c.id
+         GROUP BY c.id ORDER BY c.id DESC`).all().map(c => ({
+          id: c.id, kind: c.kind, title: c.title, entryFee: c.entry_fee,
+          entries: c.entries, pot: c.entries * c.entry_fee,
+          collected: c.paid_count * c.entry_fee,
+          outstanding: (c.entries - c.paid_count) * c.entry_fee,
+        }));
+      const fantasyRows = db.prepare(
+        `SELECT l.id, l.name, l.entry_fee, l.status,
+                COUNT(t.id) AS teams,
+                COALESCE(SUM(CASE WHEN t.paid = 1 THEN 1 ELSE 0 END), 0) AS paid_count
+         FROM fantasy_leagues l LEFT JOIN fantasy_teams t ON t.league_id = l.id
+         GROUP BY l.id ORDER BY l.id DESC`).all().map(l => ({
+          id: l.id, name: l.name, entryFee: l.entry_fee, status: l.status,
+          teams: l.teams, pot: l.teams * l.entry_fee,
+          collected: l.paid_count * l.entry_fee,
+          outstanding: (l.teams - l.paid_count) * l.entry_fee,
+        }));
       return sendJson(res, 200, {
         customers: Object.values(customers), boards, collected, outstanding, signedUp,
+        contests: contestRows, fantasy: fantasyRows,
       });
     }
   }
@@ -986,7 +1989,8 @@ const HTML = `<!DOCTYPE html>
   <h1>CREAM CITY</h1>
   <div class="tag">Sports squares for the whole community — pick your square, watch it live, get paid.</div>
   <div class="chips">
-    <span class="chip">$25 Main Board • $2,475 Pot</span>
+    <span class="chip">$5 / $10 / $25 Boards</span>
+    <span class="chip">$25 Board • $2,475 Pot</span>
     <span class="chip">$50 Shotgun • $450 Pot</span>
     <span class="chip">Pays Forward &amp; Backward</span>
   </div>
@@ -1079,6 +2083,40 @@ const HTML = `<!DOCTYPE html>
     <div id="myList"></div>
   </div>
 
+  <!-- Contest tabs -->
+  <div class="card hidden" id="tabsCard">
+    <div class="row" id="tabRow">
+      <button class="btn-green btn-sm" data-tab="squares">Squares</button>
+      <button class="btn-ghost btn-sm" data-tab="pickem">Pick'em</button>
+      <button class="btn-ghost btn-sm" data-tab="parlay">Parlay</button>
+      <button class="btn-ghost btn-sm" data-tab="fantasy">Fantasy</button>
+    </div>
+  </div>
+
+  <!-- Pick'em -->
+  <div class="card hidden" id="pickemCard">
+    <h2>🏈 Weekly Pick'em Ticket</h2>
+    <p class="muted">Pick the winner of every game. <b>Winner takes all</b> — most correct picks takes the whole pot. Tiebreaker: total points in the last game of the week (Monday night). Still tied after the tiebreaker? The tied players split the pot. Picks lock at the first kickoff of the week.</p>
+    <div id="pickemList"></div>
+    <div id="pickemDetail"></div>
+  </div>
+
+  <!-- Parlay -->
+  <div class="card hidden" id="parlayCard">
+    <h2>🎯 Parlay Contest vs the Spread</h2>
+    <p class="muted">Pick your teams against the point spread. Hit them all and you split the pot with any other perfect tickets; if nobody's perfect, most covers wins (pushes don't count against you). This is a peer-to-peer pot contest — the house doesn't bank bets or pay odds. Picks lock at the earliest kickoff among your picked games.</p>
+    <div id="parlayList"></div>
+    <div id="parlayDetail"></div>
+  </div>
+
+  <!-- Fantasy -->
+  <div class="card hidden" id="fantasyCard">
+    <h2>🏆 Fantasy Football League</h2>
+    <p class="muted">Fresh league, snake draft right here in Cream City. Starters: QB, RB, RB, WR, WR, TE, FLEX, K, D/ST plus bench. Weekly points are entered by the house; standings and matchups update automatically.</p>
+    <div id="fantasyList"></div>
+    <div id="fantasyDetail"></div>
+  </div>
+
   <!-- House / admin -->
   <div class="card hidden" id="houseCard">
     <h2>House View</h2>
@@ -1093,9 +2131,21 @@ const HTML = `<!DOCTYPE html>
       <h3>Create a board</h3>
       <label>Board type</label>
       <select id="newType">
-        <option value="main">Main board — 100 squares, $25</option>
-        <option value="shotgun">Shotgun board — 10 squares, $50</option>
+        <option value="main">Main board — 100 squares</option>
+        <option value="shotgun">Shotgun board — 10 squares</option>
       </select>
+      <label>Square price (lowest $5)</label>
+      <div class="row">
+        <select id="newPricePreset">
+          <option value="5">$5 a square — $495 pot</option>
+          <option value="10">$10 a square — $990 pot</option>
+          <option value="25" selected>$25 a square — $2,475 pot</option>
+          <option value="50">$50 a square — $4,950 pot</option>
+          <option value="custom">Custom amount…</option>
+        </select>
+        <input id="newPriceCustom" type="number" min="5" inputmode="numeric" placeholder="Custom $ (min $5)" style="display:none">
+      </div>
+      <p class="muted">Payouts scale with the price: a $10 board pays Q1 $120/$40, Half $150/$50, Q3 $120/$40, Final $350/$120. Shotgun boards use the same price choices (pot = 9 × price).</p>
       <label>Sport</label>
       <select id="newSport">
         <option value="football">Football</option>
@@ -1120,6 +2170,34 @@ const HTML = `<!DOCTYPE html>
         <div><label>Team / name down the side</label><input id="newTeamSide" placeholder="e.g. Bengals"></div>
       </div>
       <button class="btn-gold" id="btnCreateBoard">Create Board</button>
+
+      <h3 style="margin-top:22px">Create a pick'em ticket</h3>
+      <div class="row">
+        <div><label>NFL week (blank = current)</label><input id="pkWeek" type="number" min="1" max="18" inputmode="numeric"></div>
+        <div><label>Entry fee ($)</label><input id="pkFee" type="number" min="0" value="10" inputmode="numeric"></div>
+      </div>
+      <button class="btn-gold" id="btnCreatePickem">Create Pick'em from NFL Schedule</button>
+
+      <h3 style="margin-top:22px">Create a parlay contest</h3>
+      <div class="row">
+        <div><label>NFL week (blank = current)</label><input id="plWeek" type="number" min="1" max="18" inputmode="numeric"></div>
+        <div><label>Entry fee ($)</label><input id="plFee" type="number" min="0" value="10" inputmode="numeric"></div>
+        <div><label>Picks required</label>
+          <select id="plPicks"><option>3</option><option>4</option><option>5</option></select></div>
+      </div>
+      <p class="muted">Live point spreads load from ESPN when available; you can edit any line in the contest before it locks (edited lines show as house-set).</p>
+      <button class="btn-gold" id="btnCreateParlay">Create Parlay Contest with Live Spreads</button>
+
+      <h3 style="margin-top:22px">Create a fantasy league</h3>
+      <label>League name</label>
+      <input id="ffName" placeholder="e.g. Cream City Fantasy League">
+      <div class="row">
+        <div><label>Teams</label><input id="ffTeams" type="number" min="4" max="16" value="8" inputmode="numeric"></div>
+        <div><label>Entry fee ($)</label><input id="ffFee" type="number" min="0" value="25" inputmode="numeric"></div>
+      </div>
+      <label>Draft date / note</label>
+      <input id="ffNote" placeholder="e.g. Draft Sunday 7 PM CT — be online">
+      <button class="btn-gold" id="btnCreateFantasy">Create Fantasy League</button>
 
       <h3 style="margin-top:22px">Signed-up customers</h3>
       <div id="signedUpList"></div>
@@ -1192,6 +2270,7 @@ function renderWho() {
       '<div class="muted">' + esc(state.user.email) + '</div>';
     $('authCard').classList.add('hidden');
     $('boardsCard').classList.remove('hidden');
+    $('tabsCard').classList.remove('hidden');
     $('btnMyPicks').classList.remove('hidden');
     $('btnLogout').classList.remove('hidden');
     $('liveNote').classList.remove('hidden');
@@ -1200,6 +2279,10 @@ function renderWho() {
       '<div class="muted">Sign up to pick squares and watch the board live.</div>';
     $('authCard').classList.remove('hidden');
     $('boardsCard').classList.add('hidden');
+    $('tabsCard').classList.add('hidden');
+    $('pickemCard').classList.add('hidden');
+    $('parlayCard').classList.add('hidden');
+    $('fantasyCard').classList.add('hidden');
     $('boardCard').classList.add('hidden');
     $('myCard').classList.add('hidden');
     $('btnMyPicks').classList.add('hidden');
@@ -1439,6 +2522,17 @@ function loadCollector() {
         return '<p class="muted">' + esc(b.title) + ': ' + b.sold + '/' + b.sellable + ' sold • collected ' +
           money(b.collected) + ' • outstanding ' + money(b.outstanding) + '</p>';
       }).join('');
+    (d.contests || []).forEach(function (c) {
+      $('collectorSummary').innerHTML += '<p class="muted">' +
+        (c.kind === 'pickem' ? 'Pick\'em' : 'Parlay') + ' — ' + esc(c.title) + ': ' +
+        c.entries + ' entered • pot ' + money(c.pot) + ' • collected ' + money(c.collected) +
+        ' • outstanding ' + money(c.outstanding) + '</p>';
+    });
+    (d.fantasy || []).forEach(function (l) {
+      $('collectorSummary').innerHTML += '<p class="muted">Fantasy — ' + esc(l.name) + ': ' +
+        l.teams + ' teams • pot ' + money(l.pot) + ' • collected ' + money(l.collected) +
+        ' • outstanding ' + money(l.outstanding) + '</p>';
+    });
     var su = d.signedUp || [];
     if (!su.length) {
       $('signedUpList').innerHTML = '<p class="muted">Nobody has signed up yet.</p>';
@@ -1493,6 +2587,13 @@ function connectLive() {
         toast('Score posted — check the winners banner.');
       }
       loadBoards();
+    } else if (d.type === 'contest') {
+      if (!$('pickemCard').classList.contains('hidden')) loadContests('pickem');
+      if (!$('parlayCard').classList.contains('hidden')) loadContests('parlay');
+      if (state.admin) loadCollector();
+    } else if (d.type === 'fantasy') {
+      if (!$('fantasyCard').classList.contains('hidden')) loadFantasy();
+      if (state.admin) loadCollector();
     } else if (d.type === 'payment' || d.type === 'board') {
       loadBoards();
       if (state.admin) loadCollector();
@@ -1626,9 +2727,16 @@ $('btnLoadGames').addEventListener('click', function () {
 });
 updatePickerVisibility();
 
+$('newPricePreset').addEventListener('change', function () {
+  $('newPriceCustom').style.display = this.value === 'custom' ? '' : 'none';
+});
 $('btnCreateBoard').addEventListener('click', function () {
+  var price = $('newPricePreset').value === 'custom'
+    ? Number($('newPriceCustom').value) : Number($('newPricePreset').value);
+  if (!price || price < 5) { toast('Lowest square is $5.'); return; }
   api('/api/admin/boards', { method: 'POST', body: {
     type: $('newType').value, sport: $('newSport').value, title: $('newTitle').value,
+    price: price,
     teamTop: $('newTeamTop').value, teamSide: $('newTeamSide').value,
     gameTime: pickedGame ? pickedGame.startTime : null,
     gameLabel: pickedGame ? pickedGame.label : null
@@ -1680,6 +2788,521 @@ $('btnDeleteBoard').addEventListener('click', function () {
     })
     .catch(function (e) { showErr('boardErr', e.message); });
 });
+
+
+/* ================= Contests: Pick'em / Parlay / Fantasy ================= */
+var contestState = { pickem: [], parlay: [], fantasy: [], open: {} };
+
+function showTab(tab) {
+  Array.prototype.forEach.call(document.querySelectorAll('#tabRow [data-tab]'), function (b) {
+    b.className = (b.getAttribute('data-tab') === tab ? 'btn-green' : 'btn-ghost') + ' btn-sm';
+  });
+  $('boardsCard').classList.toggle('hidden', tab !== 'squares' || !state.user);
+  if (tab !== 'squares') $('boardCard').classList.add('hidden');
+  $('pickemCard').classList.toggle('hidden', tab !== 'pickem');
+  $('parlayCard').classList.toggle('hidden', tab !== 'parlay');
+  $('fantasyCard').classList.toggle('hidden', tab !== 'fantasy');
+  if (tab === 'pickem') loadContests('pickem');
+  if (tab === 'parlay') loadContests('parlay');
+  if (tab === 'fantasy') loadFantasy();
+}
+Array.prototype.forEach.call(document.querySelectorAll('#tabRow [data-tab]'), function (b) {
+  b.addEventListener('click', function () { showTab(b.getAttribute('data-tab')); });
+});
+
+function spreadText(g) {
+  if (g.spread == null) return 'No line posted';
+  if (g.spread === 0) return 'Pick\'em (even)';
+  var fav = g.spread < 0 ? g.home : g.away;
+  return fav + ' ' + (-Math.abs(g.spread)) + ' • ' +
+    (g.spread < 0 ? g.away : g.home) + ' +' + Math.abs(g.spread);
+}
+
+function loadContests(kind) {
+  return api('/api/' + kind).then(function (d) {
+    contestState[kind] = d.contests;
+    var listEl = $(kind + 'List');
+    if (!d.contests.length) {
+      listEl.innerHTML = '<p class="muted">No ' + (kind === 'pickem' ? 'pick\'em tickets' : 'parlay contests') +
+        ' yet. The house creates them in House View.</p>';
+      $(kind + 'Detail').innerHTML = '';
+      return;
+    }
+    listEl.innerHTML = d.contests.map(function (c) {
+      return '<button class="boardlink" data-contest="' + kind + ':' + c.id + '">' +
+        '<div class="t">' + esc(c.title) + '</div>' +
+        '<div class="muted">' + money(c.entryFee) + ' entry • ' + money(c.pot) + ' pot • ' +
+        c.entries + ' entered' + (kind === 'parlay' ? ' • pick ' + c.picksRequired + ' vs the spread' : '') +
+        (c.locked ? ' • 🔒 LOCKED' : ' • locks ' + esc(fmtCT(c.lockTime))) +
+        (c.allFinal ? ' • FINAL' : '') + '</div></button>';
+    }).join('');
+    Array.prototype.forEach.call(listEl.querySelectorAll('[data-contest]'), function (el) {
+      el.addEventListener('click', function () {
+        var id = Number(el.getAttribute('data-contest').split(':')[1]);
+        contestState.open[kind] = id;
+        renderContest(kind, contestState[kind].filter(function (c) { return c.id === id; })[0]);
+      });
+    });
+    var openId = contestState.open[kind];
+    var cur = d.contests.filter(function (c) { return c.id === openId; })[0] || d.contests[0];
+    contestState.open[kind] = cur.id;
+    renderContest(kind, cur);
+  }).catch(function (e) { toast(e.message); });
+}
+
+function renderContest(kind, c) {
+  if (!c) return;
+  var mine = c.standings.filter(function (s) { return s.mine; })[0];
+  var myPicks = {};
+  if (mine) mine.picks.forEach(function (p) { myPicks[p.gameId] = p.pick; });
+  var html = '<h3>' + esc(c.title) + '</h3>' +
+    '<p class="muted">' + money(c.entryFee) + ' entry • <b>' + money(c.pot) + ' pot</b> • ' +
+    c.entries + ' entered • ' +
+    (c.locked ? '🔒 Picks locked' : 'Picks lock ' + esc(fmtCT(c.lockTime))) +
+    (mine ? ' • Your ticket is in' + (mine.paid ? ' (PAID)' : ' — pay the house ' + money(c.entryFee) + ' via Cash App/Zelle') : '') +
+    '</p>';
+  if (c.allFinal && c.standings.some(function (s) { return s.winner; })) {
+    html += '<div class="winners" style="display:block"><h3>🏆 Winner takes all</h3>' +
+      c.standings.filter(function (s) { return s.winner; }).map(function (s) {
+        return '<div class="w"><b>' + esc(s.name) + '</b> wins <b>' + money(s.share) + '</b></div>';
+      }).join('') + '</div>';
+  }
+  html += '<div id="' + kind + 'Games">';
+  c.games.forEach(function (g) {
+    var pick = myPicks[g.id];
+    html += '<div style="border:1.5px solid #cfe3d4;border-radius:12px;padding:10px;margin:8px 0">' +
+      '<div class="muted">🕐 ' + esc(fmtCT(g.startTime)) +
+      (kind === 'parlay' ? ' • ' + esc(spreadText(g)) +
+        (g.spreadSource ? ' <span>(' + esc(g.spreadSource) + ')</span>' : '') : '') +
+      (g.final ? ' • <b>FINAL: ' + esc(g.away) + ' ' + g.awayScore + ', ' + esc(g.home) + ' ' + g.homeScore + '</b>' : '') +
+      '</div><div class="row" style="margin-top:6px">' +
+      ['away', 'home'].map(function (side) {
+        var team = side === 'away' ? g.away : g.home;
+        var line = '';
+        if (kind === 'parlay' && g.spread != null) {
+          var s = side === 'home' ? g.spread : -g.spread;
+          line = ' (' + (s > 0 ? '+' + s : s) + ')';
+        }
+        var sel = pick === side;
+        return '<button type="button" class="' + (sel ? 'btn-green' : 'btn-ghost') + ' btn-sm" ' +
+          'data-pick="' + kind + ':' + c.id + ':' + g.id + ':' + side + '"' +
+          (c.locked ? ' disabled' : '') + '>' + esc(team) + line + '</button>';
+      }).join('') + '</div>';
+    if (state.admin) {
+      html += '<div class="row" style="margin-top:6px">' +
+        '<input type="number" inputmode="numeric" placeholder="' + esc(g.away) + ' final" id="fs-' + kind + '-' + g.id + '-a" value="' + (g.awayScore == null ? '' : g.awayScore) + '">' +
+        '<input type="number" inputmode="numeric" placeholder="' + esc(g.home) + ' final" id="fs-' + kind + '-' + g.id + '-h" value="' + (g.homeScore == null ? '' : g.homeScore) + '">' +
+        '<button type="button" class="btn-ghost btn-sm" data-score="' + kind + ':' + c.id + ':' + g.id + '">Post Final</button></div>';
+      if (kind === 'parlay') {
+        html += '<div class="row" style="margin-top:6px">' +
+          '<input type="number" step="0.5" inputmode="decimal" placeholder="Home spread (e.g. -3.5)" id="sp-' + g.id + '" value="' + (g.spread == null ? '' : g.spread) + '">' +
+          '<button type="button" class="btn-ghost btn-sm" data-spread="' + c.id + ':' + g.id + '">Set House Line</button></div>';
+      }
+    }
+    html += '</div>';
+  });
+  html += '</div>';
+  if (!c.locked) {
+    if (kind === 'pickem') {
+      html += '<label>Monday-night total points tiebreaker (last game)</label>' +
+        '<input id="pickemTb" type="number" min="0" max="200" inputmode="numeric" value="' +
+        (mine && mine.tiebreaker != null ? mine.tiebreaker : '') + '" placeholder="e.g. 47">';
+    }
+    html += '<button class="btn-gold" id="btnEnter-' + kind + '">' +
+      (mine ? 'Update My Ticket' : 'Enter Ticket — ' + money(c.entryFee)) + '</button>' +
+      '<p class="muted" style="margin-top:6px">' +
+      (kind === 'pickem'
+        ? 'Pick every game. You can change picks until the first kickoff.'
+        : 'Tap exactly ' + c.picksRequired + ' teams against the spread. You can change picks until your earliest picked game kicks off.') +
+      ' Pay the house by Cash App/Zelle; the house marks you paid.</p>';
+  }
+  if (c.standings.length) {
+    html += '<h3>Standings</h3><table class="list"><tr><th>Player</th><th>' +
+      (kind === 'pickem' ? 'Correct' : 'Covers') + '</th>' +
+      (kind === 'pickem' ? '<th>Tiebreaker</th>' : '<th>Push/Loss</th>') +
+      (state.admin ? '<th>Paid</th>' : '') + '</tr>';
+    c.standings.forEach(function (s) {
+      html += '<tr><td><b>' + esc(s.name) + '</b>' + (s.mine ? ' (you)' : '') +
+        (s.winner ? ' 🏆 ' + money(s.share) : '') + (s.perfect ? ' ⭐ perfect' : '') + '</td><td>' +
+        (kind === 'pickem' ? s.correct : s.covers) + '</td><td>' +
+        (kind === 'pickem'
+          ? (s.tiebreaker == null ? '—' : s.tiebreaker +
+             (s.tiebreakerDiff != null ? ' (off by ' + s.tiebreakerDiff + ')' : ''))
+          : s.pushes + ' / ' + s.losses) + '</td>' +
+        (state.admin
+          ? '<td><button type="button" class="btn-ghost btn-sm" data-pay="' + kind + ':' + c.id + ':' + s.entryId + ':' + (s.paid ? '0' : '1') + '">' +
+            (s.paid ? 'PAID' + (s.payMethod ? ' • ' + esc(s.payMethod) : '') : 'Mark Paid') + '</button></td>'
+          : '') + '</tr>';
+    });
+    html += '</table>';
+  }
+  if (state.admin) {
+    html += '<div class="row" style="margin-top:12px">' +
+      '<button type="button" class="btn-green btn-sm" data-pull="' + kind + ':' + c.id + '">⬇ Pull Finals from ESPN</button>' +
+      '<button type="button" class="btn-ghost btn-sm" data-lock="' + kind + ':' + c.id + '">' +
+      (c.status === 'open' ? 'Lock Contest' : 'Reopen Contest') + '</button>' +
+      '<button type="button" class="btn-red btn-sm" data-delcontest="' + kind + ':' + c.id + '">Delete</button></div>';
+  }
+  $(kind + 'Detail').innerHTML = html;
+
+  Array.prototype.forEach.call($(kind + 'Detail').querySelectorAll('[data-pick]'), function (el) {
+    el.addEventListener('click', function () {
+      var parts = el.getAttribute('data-pick').split(':');
+      var gameId = Number(parts[2]), side = parts[3];
+      var cur = contestState[kind].filter(function (x) { return x.id === c.id; })[0];
+      var my = cur.standings.filter(function (s) { return s.mine; })[0];
+      if (!my) {
+        my = { mine: true, name: state.user ? state.user.displayName : 'You', picks: [],
+               correct: 0, covers: 0, pushes: 0, losses: 0, tiebreaker: null };
+        cur.standings.push(my);
+      }
+      var existing = my.picks.filter(function (p) { return p.gameId === gameId; })[0];
+      if (existing && existing.pick === side) {
+        my.picks = my.picks.filter(function (p) { return p.gameId !== gameId; });
+      } else if (existing) {
+        existing.pick = side;
+      } else {
+        my.picks.push({ gameId: gameId, pick: side, result: null });
+      }
+      var tb = $('pickemTb') ? $('pickemTb').value : null;
+      renderContest(kind, cur);
+      if (tb != null && $('pickemTb')) $('pickemTb').value = tb;
+    });
+  });
+  var enterBtn = $('btnEnter-' + kind);
+  if (enterBtn) enterBtn.addEventListener('click', function () {
+    var cur = contestState[kind].filter(function (x) { return x.id === c.id; })[0];
+    var my = cur.standings.filter(function (s) { return s.mine; })[0];
+    var picks = my ? my.picks.map(function (p) { return { gameId: p.gameId, pick: p.pick }; }) : [];
+    var body = { picks: picks };
+    if (kind === 'pickem') body.tiebreaker = Number($('pickemTb').value);
+    api('/api/' + kind + '/' + c.id + '/enter', { method: 'POST', body: body })
+      .then(function () {
+        toast('Ticket in! Pay the house ' + money(c.entryFee) + ' via Cash App/Zelle.');
+        loadContests(kind); if (state.admin) loadCollector();
+      })
+      .catch(function (e) { toast(e.message); });
+  });
+  Array.prototype.forEach.call($(kind + 'Detail').querySelectorAll('[data-score]'), function (el) {
+    el.addEventListener('click', function () {
+      var p = el.getAttribute('data-score').split(':');
+      api('/api/admin/' + kind + '/' + p[1] + '/score', { method: 'POST', body: {
+        gameId: Number(p[2]),
+        awayScore: Number($('fs-' + kind + '-' + p[2] + '-a').value),
+        homeScore: Number($('fs-' + kind + '-' + p[2] + '-h').value)
+      }}).then(function () { toast('Final posted.'); loadContests(kind); })
+        .catch(function (e) { toast(e.message); });
+    });
+  });
+  Array.prototype.forEach.call($(kind + 'Detail').querySelectorAll('[data-spread]'), function (el) {
+    el.addEventListener('click', function () {
+      var p = el.getAttribute('data-spread').split(':');
+      api('/api/admin/parlay/' + p[0] + '/spread', { method: 'POST', body: {
+        gameId: Number(p[1]), spread: Number($('sp-' + p[1]).value)
+      }}).then(function () { toast('House line set.'); loadContests('parlay'); })
+        .catch(function (e) { toast(e.message); });
+    });
+  });
+  Array.prototype.forEach.call($(kind + 'Detail').querySelectorAll('[data-pay]'), function (el) {
+    el.addEventListener('click', function () {
+      var p = el.getAttribute('data-pay').split(':');
+      var paid = p[3] === '1';
+      var method = '';
+      if (paid) {
+        method = window.prompt('Payment method (Cash App, Zelle, or other electronic):', 'Cash App');
+        if (!method) return;
+      }
+      api('/api/admin/' + kind + '/' + p[1] + '/payment', { method: 'POST', body: {
+        entryId: Number(p[2]), paid: paid, method: method
+      }}).then(function () { loadContests(kind); loadCollector(); })
+        .catch(function (e) { toast(e.message); });
+    });
+  });
+  Array.prototype.forEach.call($(kind + 'Detail').querySelectorAll('[data-pull]'), function (el) {
+    el.addEventListener('click', function () {
+      var p = el.getAttribute('data-pull').split(':');
+      api('/api/admin/' + kind + '/' + p[1] + '/pull-finals', { method: 'POST', body: {} })
+        .then(function (d) { toast(d.updated + ' final score(s) pulled from ESPN.'); loadContests(kind); })
+        .catch(function (e) { toast(e.message); });
+    });
+  });
+  Array.prototype.forEach.call($(kind + 'Detail').querySelectorAll('[data-lock]'), function (el) {
+    el.addEventListener('click', function () {
+      var p = el.getAttribute('data-lock').split(':');
+      var action = c.status === 'open' ? 'lock' : 'reopen';
+      api('/api/admin/' + kind + '/' + p[1] + '/' + action, { method: 'POST', body: {} })
+        .then(function () { loadContests(kind); })
+        .catch(function (e) { toast(e.message); });
+    });
+  });
+  Array.prototype.forEach.call($(kind + 'Detail').querySelectorAll('[data-delcontest]'), function (el) {
+    el.addEventListener('click', function () {
+      if (!window.confirm('Delete this contest and all tickets?')) return;
+      var p = el.getAttribute('data-delcontest').split(':');
+      api('/api/admin/' + kind + '/' + p[1] + '/delete', { method: 'POST', body: {} })
+        .then(function () { contestState.open[kind] = null; loadContests(kind); loadCollector(); })
+        .catch(function (e) { toast(e.message); });
+    });
+  });
+}
+
+/* ---------- Fantasy UI ---------- */
+function loadFantasy() {
+  return api('/api/fantasy').then(function (d) {
+    contestState.fantasy = d.leagues;
+    if (!d.leagues.length) {
+      $('fantasyList').innerHTML = '<p class="muted">No fantasy league yet. The house creates one in House View.</p>';
+      $('fantasyDetail').innerHTML = '';
+      return;
+    }
+    $('fantasyList').innerHTML = d.leagues.map(function (l) {
+      return '<button class="boardlink" data-league="' + l.id + '">' +
+        '<div class="t">' + esc(l.name) + '</div>' +
+        '<div class="muted">' + money(l.entryFee) + ' entry • ' + money(l.pot) + ' pot • ' +
+        l.teams.length + '/' + l.teamCount + ' teams • ' + esc(l.status) +
+        (l.draftNote ? ' • ' + esc(l.draftNote) : '') + '</div></button>';
+    }).join('');
+    Array.prototype.forEach.call($('fantasyList').querySelectorAll('[data-league]'), function (el) {
+      el.addEventListener('click', function () {
+        contestState.open.fantasy = Number(el.getAttribute('data-league'));
+        renderFantasy(contestState.fantasy.filter(function (l) {
+          return l.id === contestState.open.fantasy;
+        })[0]);
+      });
+    });
+    var cur = d.leagues.filter(function (l) { return l.id === contestState.open.fantasy; })[0] || d.leagues[0];
+    contestState.open.fantasy = cur.id;
+    renderFantasy(cur);
+  }).catch(function (e) { toast(e.message); });
+}
+
+function renderFantasy(l) {
+  if (!l) return;
+  var html = '<h3>' + esc(l.name) + '</h3>' +
+    '<p class="muted">' + money(l.entryFee) + ' entry • <b>' + money(l.pot) + ' pot</b> • ' +
+    l.teams.length + '/' + l.teamCount + ' teams • Status: <b>' + esc(l.status) + '</b>' +
+    (l.draftNote ? '<br>📅 ' + esc(l.draftNote) : '') + '</p>';
+  if (l.status === 'joining' && !l.myTeamId) {
+    html += '<label>Your team name</label><input id="ffTeamName" placeholder="e.g. Cream City Kings">' +
+      '<button class="btn-gold" id="btnJoinLeague">Join League — ' + money(l.entryFee) + '</button>';
+  }
+  if (state.admin && l.status === 'joining') {
+    html += '<button class="btn-green" id="btnStartDraft" style="width:100%;margin-top:10px">🎲 Start Snake Draft (random order)</button>' +
+      '<p class="muted">Needs at least 4 teams. Draft order is randomized; picks snake back and forth for ' + l.rounds + ' rounds.</p>';
+  }
+  if (l.status === 'drafting') {
+    html += '<div class="winners" style="display:block"><h3>🎲 Draft — Round ' + l.draft.round +
+      ', Pick ' + l.draft.pickNo + ' of ' + l.draft.totalPicks + '</h3>' +
+      '<div class="w">On the clock: <b>' + esc(l.draft.onClockName || '') + '</b>' +
+      (l.draft.onClockTeamId === l.myTeamId ? ' — that\'s YOU, pick below!' : '') + '</div></div>';
+    var iPick = l.draft.onClockTeamId === l.myTeamId || state.admin;
+    if (iPick) {
+      html += '<div class="row"><input id="ffSearch" placeholder="Search players…">' +
+        '<select id="ffPos"><option value="">All positions</option>' +
+        ['QB', 'RB', 'WR', 'TE', 'K', 'DST'].map(function (p) {
+          return '<option>' + p + '</option>';
+        }).join('') + '</select></div><div id="ffPlayers" style="max-height:320px;overflow-y:auto;margin-top:8px"></div>';
+    }
+    if (l.draft.recentPicks.length) {
+      html += '<h3>Recent picks</h3>' + l.draft.recentPicks.map(function (p) {
+        return '<p class="muted">#' + p.pickNo + ' ' + esc(p.teamName) + ' — <b>' +
+          esc(p.playerName) + '</b> (' + esc(p.position) + ', ' + esc(p.team) + ')</p>';
+      }).join('');
+    }
+  }
+  html += '<h3>Teams</h3>';
+  if (!l.teams.length) html += '<p class="muted">No teams yet — be the first to join.</p>';
+  l.teams.forEach(function (t) {
+    html += '<div style="border:1.5px solid #cfe3d4;border-radius:12px;padding:10px;margin:8px 0">' +
+      '<b>' + esc(t.teamName) + '</b> <span class="muted">(' + esc(t.owner) + ')' +
+      (t.draftSlot ? ' • draft slot ' + t.draftSlot : '') +
+      (t.mine ? ' • your team' : '') +
+      (t.paid != null ? (t.paid ? ' • PAID' : ' • owes ' + money(l.entryFee)) : '') + '</span>';
+    if (t.roster.length) {
+      html += '<div class="muted" style="margin-top:4px">' + t.roster.map(function (p) {
+        return esc(p.position) + ' ' + esc(p.name) + ' (' + esc(p.team) + ')';
+      }).join(' • ') + '</div>';
+    }
+    if (state.admin) {
+      html += '<button type="button" class="btn-ghost btn-sm" data-ffpay="' + t.id + ':' + (t.paid ? '0' : '1') +
+        '" style="margin-top:6px">' + (t.paid ? 'PAID' + (t.payMethod ? ' • ' + esc(t.payMethod) : '') : 'Mark Paid') + '</button>';
+    }
+    html += '</div>';
+  });
+  if (l.myTeamId && l.status !== 'joining') {
+    var myTeam = l.teams.filter(function (t) { return t.id === l.myTeamId; })[0];
+    html += '<h3>Set my lineup</h3><div class="row"><div><label>Week</label>' +
+      '<input id="ffWeek" type="number" min="1" max="20" value="1" inputmode="numeric"></div></div>';
+    l.slots.forEach(function (slot) {
+      var eligible = myTeam.roster.filter(function (p) {
+        return slot === 'FLEX' ? ['RB', 'WR', 'TE'].indexOf(p.position) !== -1
+          : slot.indexOf('RB') === 0 ? p.position === 'RB'
+          : slot.indexOf('WR') === 0 ? p.position === 'WR'
+          : p.position === slot;
+      });
+      html += '<label>' + slot + '</label><select id="ffSlot-' + slot + '">' +
+        '<option value="">— empty —</option>' + eligible.map(function (p) {
+          return '<option value="' + esc(p.key) + '">' + esc(p.name) + ' (' +
+            esc(p.position) + ', ' + esc(p.team) + ')</option>';
+        }).join('') + '</select>';
+    });
+    html += '<button class="btn-gold" id="btnSaveLineup">Save Lineup</button>';
+  }
+  if (l.matchups.length) {
+    var teamName = {};
+    l.teams.forEach(function (t) { teamName[t.id] = t.teamName; });
+    html += '<h3>Standings</h3><table class="list"><tr><th>Team</th><th>W-L-T</th><th>Points For</th></tr>' +
+      l.standings.map(function (s) {
+        return '<tr><td><b>' + esc(teamName[s.teamId] || '') + '</b></td><td>' +
+          s.wins + '-' + s.losses + '-' + s.ties + '</td><td>' + s.pointsFor + '</td></tr>';
+      }).join('') + '</table>';
+    html += '<h3>Matchups</h3>' + l.matchups.map(function (m) {
+      return '<p class="muted"><b>Week ' + m.week + ':</b> ' + m.games.map(function (g) {
+        return esc(teamName[g.homeTeamId] || '') +
+          (g.homePoints != null ? ' ' + g.homePoints : '') + ' vs ' +
+          esc(teamName[g.awayTeamId] || '') +
+          (g.awayPoints != null ? ' ' + g.awayPoints : '');
+      }).join(' • ') + '</p>';
+    }).join('');
+  }
+  if (state.admin) {
+    html += '<h3>House: enter weekly team points</h3>' +
+      '<p class="muted">Points come from the house\'s scoring source; standings and matchups compute automatically.</p>' +
+      '<div class="row"><select id="ffScoreTeam">' + l.teams.map(function (t) {
+        return '<option value="' + t.id + '">' + esc(t.teamName) + '</option>';
+      }).join('') + '</select>' +
+      '<input id="ffScoreWeek" type="number" min="1" max="20" value="1" inputmode="numeric" placeholder="Week">' +
+      '<input id="ffScorePoints" type="number" step="0.01" inputmode="decimal" placeholder="Points"></div>' +
+      '<button class="btn-gold" id="btnFfScore">Post Points</button>' +
+      '<h3>House: add a player to the pool</h3>' +
+      '<div class="row"><input id="ffAddName" placeholder="Player name">' +
+      '<select id="ffAddPos">' + ['QB', 'RB', 'WR', 'TE', 'K', 'DST'].map(function (p) {
+        return '<option>' + p + '</option>';
+      }).join('') + '</select>' +
+      '<input id="ffAddTeam" placeholder="NFL team (e.g. KC)"></div>' +
+      '<button class="btn-ghost btn-sm" id="btnFfAddPlayer" style="margin-top:8px">Add Player</button>' +
+      '<div style="margin-top:12px"><button class="btn-red btn-sm" id="btnFfDelete">Delete League</button></div>';
+  }
+  $('fantasyDetail').innerHTML = html;
+
+  var joinBtn = $('btnJoinLeague');
+  if (joinBtn) joinBtn.addEventListener('click', function () {
+    api('/api/fantasy/' + l.id + '/join', { method: 'POST', body: { teamName: $('ffTeamName').value } })
+      .then(function () {
+        toast('You\'re in! Pay the house ' + money(l.entryFee) + ' via Cash App/Zelle.');
+        loadFantasy(); if (state.admin) loadCollector();
+      })
+      .catch(function (e) { toast(e.message); });
+  });
+  var startBtn = $('btnStartDraft');
+  if (startBtn) startBtn.addEventListener('click', function () {
+    if (!window.confirm('Start the draft now? Team joining closes.')) return;
+    api('/api/admin/fantasy/' + l.id + '/start-draft', { method: 'POST', body: {} })
+      .then(function () { toast('Draft started!'); loadFantasy(); })
+      .catch(function (e) { toast(e.message); });
+  });
+  function loadPlayers() {
+    var q = encodeURIComponent($('ffSearch').value || '');
+    var pos = encodeURIComponent($('ffPos').value || '');
+    api('/api/fantasy/players?leagueId=' + l.id + '&q=' + q + '&pos=' + pos).then(function (d) {
+      $('ffPlayers').innerHTML = '<p class="muted">' + esc(d.source) + ' • ' + d.total + ' players in pool</p>' +
+        (d.players.length ? d.players.map(function (p) {
+          return '<button type="button" class="boardlink" data-draft="' + esc(p.key) + '">' +
+            '<div class="t">' + esc(p.name) + '</div><div class="muted">' +
+            esc(p.position) + ' • ' + esc(p.team) + ' — tap to draft</div></button>';
+        }).join('') : '<p class="muted">No available players match.</p>');
+      Array.prototype.forEach.call($('ffPlayers').querySelectorAll('[data-draft]'), function (el) {
+        el.addEventListener('click', function () {
+          api('/api/fantasy/' + l.id + '/draft-pick', { method: 'POST',
+            body: { playerKey: el.getAttribute('data-draft') } })
+            .then(function () { toast('Pick in!'); loadFantasy(); })
+            .catch(function (e) { toast(e.message); });
+        });
+      });
+    }).catch(function (e) { toast(e.message); });
+  }
+  if ($('ffSearch')) {
+    $('ffSearch').addEventListener('input', loadPlayers);
+    $('ffPos').addEventListener('change', loadPlayers);
+    loadPlayers();
+  }
+  var lineupBtn = $('btnSaveLineup');
+  if (lineupBtn) lineupBtn.addEventListener('click', function () {
+    var lineup = {};
+    l.slots.forEach(function (slot) { lineup[slot] = $('ffSlot-' + slot).value; });
+    api('/api/fantasy/' + l.id + '/lineup', { method: 'POST',
+      body: { week: Number($('ffWeek').value), lineup: lineup } })
+      .then(function (d) { toast('Lineup saved for week ' + d.week + ' (' + d.starters + ' starters).'); })
+      .catch(function (e) { toast(e.message); });
+  });
+  Array.prototype.forEach.call($('fantasyDetail').querySelectorAll('[data-ffpay]'), function (el) {
+    el.addEventListener('click', function () {
+      var p = el.getAttribute('data-ffpay').split(':');
+      var paid = p[1] === '1';
+      var method = '';
+      if (paid) {
+        method = window.prompt('Payment method (Cash App, Zelle, or other electronic):', 'Cash App');
+        if (!method) return;
+      }
+      api('/api/admin/fantasy/' + l.id + '/payment', { method: 'POST',
+        body: { teamId: Number(p[0]), paid: paid, method: method } })
+        .then(function () { loadFantasy(); loadCollector(); })
+        .catch(function (e) { toast(e.message); });
+    });
+  });
+  var scoreBtn = $('btnFfScore');
+  if (scoreBtn) scoreBtn.addEventListener('click', function () {
+    api('/api/admin/fantasy/' + l.id + '/score', { method: 'POST', body: {
+      teamId: Number($('ffScoreTeam').value),
+      week: Number($('ffScoreWeek').value),
+      points: Number($('ffScorePoints').value)
+    }}).then(function () { toast('Points posted.'); loadFantasy(); })
+      .catch(function (e) { toast(e.message); });
+  });
+  var addBtn = $('btnFfAddPlayer');
+  if (addBtn) addBtn.addEventListener('click', function () {
+    api('/api/admin/fantasy/' + l.id + '/add-player', { method: 'POST', body: {
+      name: $('ffAddName').value, position: $('ffAddPos').value, team: $('ffAddTeam').value
+    }}).then(function () { toast('Player added to the pool.'); loadFantasy(); })
+      .catch(function (e) { toast(e.message); });
+  });
+  var delBtn = $('btnFfDelete');
+  if (delBtn) delBtn.addEventListener('click', function () {
+    if (!window.confirm('Delete this league, teams, and draft?')) return;
+    api('/api/admin/fantasy/' + l.id + '/delete', { method: 'POST', body: {} })
+      .then(function () { contestState.open.fantasy = null; loadFantasy(); loadCollector(); })
+      .catch(function (e) { toast(e.message); });
+  });
+}
+
+/* House create-contest buttons */
+$('btnCreatePickem').addEventListener('click', function () {
+  api('/api/admin/pickem', { method: 'POST', body: {
+    week: Number($('pkWeek').value) || null, entryFee: Number($('pkFee').value) || 10
+  }}).then(function (d) {
+    toast('Pick\'em created: ' + d.contest.title);
+    showTab('pickem'); loadCollector();
+  }).catch(function (e) { toast(e.message); });
+});
+$('btnCreateParlay').addEventListener('click', function () {
+  api('/api/admin/parlay', { method: 'POST', body: {
+    week: Number($('plWeek').value) || null, entryFee: Number($('plFee').value) || 10,
+    picksRequired: Number($('plPicks').value) || 3
+  }}).then(function (d) {
+    toast('Parlay contest created: ' + d.contest.title);
+    showTab('parlay'); loadCollector();
+  }).catch(function (e) { toast(e.message); });
+});
+$('btnCreateFantasy').addEventListener('click', function () {
+  api('/api/admin/fantasy', { method: 'POST', body: {
+    name: $('ffName').value, teamCount: Number($('ffTeams').value) || 8,
+    entryFee: Number($('ffFee').value) || 25, draftNote: $('ffNote').value
+  }}).then(function (d) {
+    toast('Fantasy league created: ' + d.league.name);
+    showTab('fantasy'); loadCollector();
+  }).catch(function (e) { toast(e.message); });
+});
+
 
 loadMe();
 </script>
