@@ -81,6 +81,13 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 `);
 
+/* Migration-safe additions (existing databases on the volume). */
+(function migrate() {
+  const cols = db.prepare('PRAGMA table_info(boards)').all().map(c => c.name);
+  if (!cols.includes('game_time')) db.exec('ALTER TABLE boards ADD COLUMN game_time TEXT');
+  if (!cols.includes('game_label')) db.exec('ALTER TABLE boards ADD COLUMN game_label TEXT');
+})();
+
 /* ---------------- Board constants ---------------- */
 const MAIN_PRICE = 25;
 const SHOTGUN_PRICE = 50;
@@ -275,6 +282,8 @@ function boardDetail(board, viewer) {
     sportLabel: (SPORTS[board.sport] || SPORTS.other).label,
     teamTop: board.team_top,
     teamSide: board.team_side,
+    gameTime: board.game_time || null,
+    gameLabel: board.game_label || null,
     price: board.price,
     status: board.status,
     houseSquare: board.house_square,
@@ -336,6 +345,152 @@ function shuffleDigits() {
 }
 function cleanText(v, max) {
   return String(v == null ? '' : v).trim().slice(0, max || 80);
+}
+
+/* ---------------- Game schedules (NFL / NBA / MLB) ----------------
+ * Live from free public APIs, cached 30 minutes server-side.
+ * ESPN's scoreboard date-range query is unreliable (400s), so NFL is
+ * fetched week by week and NBA day by day. MLB uses the Stats API.
+ * Any failure returns an empty list + error note; manual board
+ * creation always still works. */
+const scheduleCache = new Map(); // sport -> { at, games }
+const SCHEDULE_TTL = 30 * 60 * 1000;
+
+async function fetchJson(url) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 12000);
+  try {
+    const r = await fetch(url, {
+      signal: ctrl.signal,
+      headers: { 'User-Agent': 'CreamCity/1.0', 'Accept': 'application/json' },
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } finally { clearTimeout(timer); }
+}
+
+function espnGames(data, sport, label) {
+  const out = [];
+  for (const e of (data && data.events) || []) {
+    const comp = (e.competitions || [])[0] || {};
+    const teams = {};
+    for (const c of comp.competitors || []) {
+      teams[c.homeAway] = c.team && c.team.displayName;
+    }
+    if (!teams.away || !teams.home) continue;
+    const state = e.status && e.status.type && e.status.type.state;
+    if (state === 'post') continue; // finished
+    out.push({
+      id: String(e.id),
+      sport,
+      away: teams.away,
+      home: teams.home,
+      startTime: new Date(e.date).toISOString(),
+      venue: (comp.venue && comp.venue.fullName) || null,
+      label: label || null,
+      status: (e.status && e.status.type && e.status.type.description) || null,
+    });
+  }
+  return out;
+}
+
+async function fetchNflSchedule() {
+  const base = 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard';
+  const current = await fetchJson(base);
+  const seasonType = (current.season && current.season.type) || 2;
+  const currentWeek = (current.week && current.week.number) || 1;
+  const jobs = [];
+  if (seasonType <= 2) {
+    for (let w = Math.max(1, currentWeek); w <= 18; w++) {
+      jobs.push(fetchJson(base + '?seasontype=2&week=' + w)
+        .then(d => espnGames(d, 'nfl', 'Week ' + w)).catch(() => []));
+    }
+  }
+  const rounds = ['Wild Card', 'Divisional Round', 'Conference Championship', 'Super Bowl'];
+  const firstPlayoffWeek = seasonType === 3 ? Math.max(1, currentWeek) : 1;
+  for (let w = firstPlayoffWeek; w <= 4; w++) {
+    jobs.push(fetchJson(base + '?seasontype=3&week=' + w)
+      .then(d => espnGames(d, 'nfl', rounds[w - 1])).catch(() => []));
+  }
+  const seen = new Set();
+  const games = [];
+  for (const list of await Promise.all(jobs)) {
+    for (const g of list) {
+      if (seen.has(g.id)) continue;
+      seen.add(g.id);
+      games.push(g);
+    }
+  }
+  return games;
+}
+
+async function fetchNbaSchedule() {
+  const base = 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=';
+  const days = [];
+  for (let i = 0; i < 45; i++) {
+    const d = new Date(Date.now() + i * 86400000);
+    days.push(d.toISOString().slice(0, 10).replace(/-/g, ''));
+  }
+  const games = [];
+  const seen = new Set();
+  for (let i = 0; i < days.length; i += 6) {
+    const batch = days.slice(i, i + 6).map(day =>
+      fetchJson(base + day).then(d => espnGames(d, 'nba', null)).catch(() => []));
+    for (const list of await Promise.all(batch)) {
+      for (const g of list) {
+        if (seen.has(g.id)) continue;
+        seen.add(g.id);
+        games.push(g);
+      }
+    }
+  }
+  return games;
+}
+
+async function fetchMlbSchedule() {
+  const now = new Date();
+  // Prepare for baseball: spring training through April of the upcoming
+  // season; once that window has passed, just the next 45 days.
+  const springYear = now.getUTCMonth() >= 9 ? now.getUTCFullYear() + 1 : now.getUTCFullYear();
+  let start = springYear + '-02-01';
+  let end = springYear + '-04-30';
+  if (now > new Date(end + 'T23:59:59Z')) {
+    start = now.toISOString().slice(0, 10);
+    end = new Date(Date.now() + 45 * 86400000).toISOString().slice(0, 10);
+  }
+  const url = 'https://statsapi.mlb.com/api/v1/schedule?sportId=1&startDate=' + start + '&endDate=' + end;
+  const data = await fetchJson(url);
+  const typeLabels = { S: 'Spring Training', R: 'Regular Season', F: 'Wild Card', D: 'Division Series', L: 'League Championship', W: 'World Series', A: 'All-Star' };
+  const games = [];
+  for (const day of (data && data.dates) || []) {
+    for (const g of day.games || []) {
+      const state = (g.status && g.status.detailedState) || '';
+      if (/final|game over|completed|cancelled|postponed/i.test(state)) continue;
+      games.push({
+        id: String(g.gamePk),
+        sport: 'mlb',
+        away: g.teams.away.team.name,
+        home: g.teams.home.team.name,
+        startTime: new Date(g.gameDate).toISOString(),
+        venue: (g.venue && g.venue.name) || null,
+        label: typeLabels[g.gameType] || null,
+        status: state || null,
+      });
+    }
+  }
+  return games;
+}
+
+async function getSchedule(sport) {
+  const hit = scheduleCache.get(sport);
+  if (hit && Date.now() - hit.at < SCHEDULE_TTL) return { games: hit.games, cached: true };
+  const fetchers = { nfl: fetchNflSchedule, nba: fetchNbaSchedule, mlb: fetchMlbSchedule };
+  const cutoff = Date.now() - 3 * 3600000; // keep today's games that just started
+  const games = (await fetchers[sport]())
+    .filter(g => new Date(g.startTime).getTime() >= cutoff)
+    .sort((a, b) => a.startTime < b.startTime ? -1 : 1);
+  scheduleCache.set(sport, { at: Date.now(), games });
+  return { games, cached: false };
 }
 
 /* Seed two starter boards on first run so the home screen is not empty. */
@@ -477,6 +632,27 @@ async function handleApi(req, res, url) {
     }
   }
 
+  /* ---- Game schedule picker (NFL / NBA / MLB) ---- */
+  if (parts[1] === 'schedule' && method === 'GET') {
+    if (!user && !admin) return sendJson(res, 401, { error: 'Sign in first.' });
+    const sport = String(url.searchParams.get('sport') || '').toLowerCase();
+    if (!['nfl', 'nba', 'mlb'].includes(sport)) {
+      return sendJson(res, 400, { error: 'Pick a sport: nfl, nba, or mlb.' });
+    }
+    try {
+      const { games, cached } = await getSchedule(sport);
+      return sendJson(res, 200, { sport, games, cached, fetchedAt: new Date().toISOString() });
+    } catch (e) {
+      const stale = scheduleCache.get(sport);
+      return sendJson(res, 200, {
+        sport,
+        games: stale ? stale.games : [],
+        cached: !!stale,
+        error: 'Schedule could not be loaded right now. You can still create the board manually.',
+      });
+    }
+  }
+
   /* ---- Live updates stream ---- */
   if (parts[1] === 'events' && method === 'GET') {
     if (!user && !admin) return sendJson(res, 401, { error: 'Sign in first.' });
@@ -523,13 +699,19 @@ async function handleApi(req, res, url) {
         (type === 'main' ? 'Main Board — $25 Squares' : 'Shotgun Board — $50 Squares');
       const teamTop = cleanText(body.teamTop, 40);
       const teamSide = cleanText(body.teamSide, 40);
+      let gameTime = null;
+      if (body.gameTime) {
+        const t = new Date(body.gameTime);
+        if (!isNaN(t.getTime())) gameTime = t.toISOString();
+      }
+      const gameLabel = cleanText(body.gameLabel, 60) || null;
       const total = type === 'main' ? 100 : 10;
       const houseSquare = crypto.randomInt(0, total);
       const info = db.prepare(
-        `INSERT INTO boards (type, title, sport, team_top, team_side, price, house_square, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+        `INSERT INTO boards (type, title, sport, team_top, team_side, price, house_square, game_time, game_label, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(type, title, sport, teamTop, teamSide,
-             type === 'main' ? MAIN_PRICE : SHOTGUN_PRICE, houseSquare, Date.now());
+             type === 'main' ? MAIN_PRICE : SHOTGUN_PRICE, houseSquare, gameTime, gameLabel, Date.now());
       const board = db.prepare('SELECT * FROM boards WHERE id = ?').get(Number(info.lastInsertRowid));
       broadcast({ type: 'board', boardId: board.id });
       return sendJson(res, 201, { ok: true, board: boardDetail(board, { user, admin }) });
@@ -924,6 +1106,13 @@ const HTML = `<!DOCTYPE html>
         <option value="horse_racing">Horse Racing</option>
         <option value="other">Other</option>
       </select>
+      <div id="gamePicker">
+        <label>Pick a scheduled game (optional — or type teams manually below)</label>
+        <button class="btn-green btn-sm" id="btnLoadGames" type="button">📅 Load Upcoming Games</button>
+        <input id="gameFilter" placeholder="Filter by team name…" style="margin-top:8px">
+        <div id="gameList" style="max-height:300px;overflow-y:auto;margin-top:8px"></div>
+        <p class="muted" id="pickedGameNote"></p>
+      </div>
       <label>Board title</label>
       <input id="newTitle" placeholder="e.g. Sunday Night Main Board">
       <div class="row">
@@ -954,6 +1143,15 @@ function esc(s) {
   });
 }
 function money(n) { return '$' + Number(n).toLocaleString('en-US'); }
+function fmtCT(iso) {
+  if (!iso) return '';
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Chicago', weekday: 'short', month: 'short', day: 'numeric',
+      hour: 'numeric', minute: '2-digit', timeZoneName: 'short'
+    }).format(new Date(iso));
+  } catch (e) { return ''; }
+}
 function toast(msg) {
   var t = $('toast'); t.textContent = msg; t.classList.add('show');
   clearTimeout(t._h); t._h = setTimeout(function () { t.classList.remove('show'); }, 4200);
@@ -1036,6 +1234,7 @@ function loadBoards() {
         '<div class="t">' + esc(b.title) + '</div>' +
         '<div class="muted">' + esc(b.sportLabel) +
         (b.teamTop || b.teamSide ? ' • ' + esc(b.teamTop) + ' vs ' + esc(b.teamSide) : '') +
+        (b.gameTime ? ' • 🕐 ' + esc(fmtCT(b.gameTime)) : '') +
         ' • ' + money(b.price) + '/square • ' + money(b.pot) + ' pot</div>' +
         '<div class="muted">' + b.sold + ' purchased • ' + open + ' open • 1 house square' +
         (b.status !== 'open' ? ' • CLOSED' : '') +
@@ -1093,6 +1292,7 @@ function renderBoard(b) {
   var open = (b.totalSquares - 1) - b.sold;
   $('boardMeta').textContent = b.sportLabel +
     (b.teamTop || b.teamSide ? ' • ' + b.teamTop + ' (top) vs ' + b.teamSide + ' (side)' : '') +
+    (b.gameTime ? ' • 🕐 ' + fmtCT(b.gameTime) + (b.gameLabel ? ' (' + b.gameLabel + ')' : '') : '') +
     ' • ' + money(b.price) + ' a square • ' + money(b.pot) + ' pot • ' +
     b.sold + ' purchased, ' + open + ' open' + (b.status !== 'open' ? ' • CLOSED' : '');
   renderWinners(b);
@@ -1357,13 +1557,85 @@ $('btnHouseLogout').addEventListener('click', function () {
     state.admin = false; renderWho(); loadBoards();
   });
 });
+/* Game schedule picker (NFL / NBA / MLB) */
+var pickedGame = null;
+var scheduleGames = [];
+var SCHEDULE_SPORTS = { football: 'nfl', basketball: 'nba', baseball: 'mlb' };
+function renderGameList() {
+  var filter = ($('gameFilter').value || '').toLowerCase();
+  var matches = scheduleGames.filter(function (g) {
+    return !filter || (g.away + ' ' + g.home).toLowerCase().indexOf(filter) !== -1;
+  });
+  if (!scheduleGames.length) { $('gameList').innerHTML = ''; return; }
+  if (!matches.length) {
+    $('gameList').innerHTML = '<p class="muted">No games match that team.</p>';
+    return;
+  }
+  var shown = matches.slice(0, 100);
+  $('gameList').innerHTML = shown.map(function (g, i) {
+    return '<button type="button" class="boardlink" data-game="' + scheduleGames.indexOf(g) + '">' +
+      '<div class="t">' + esc(g.away) + ' at ' + esc(g.home) + '</div>' +
+      '<div class="muted">🕐 ' + esc(fmtCT(g.startTime)) +
+      (g.label ? ' • ' + esc(g.label) : '') +
+      (g.venue ? ' • ' + esc(g.venue) : '') + '</div></button>';
+  }).join('') + (matches.length > shown.length
+    ? '<p class="muted">Showing first ' + shown.length + ' of ' + matches.length + ' games — filter by team to narrow it down.</p>' : '');
+  Array.prototype.forEach.call($('gameList').querySelectorAll('[data-game]'), function (el) {
+    el.addEventListener('click', function () {
+      var g = scheduleGames[Number(el.getAttribute('data-game'))];
+      pickedGame = g;
+      $('newTitle').value = g.away + ' at ' + g.home;
+      $('newTeamTop').value = g.home;
+      $('newTeamSide').value = g.away;
+      $('pickedGameNote').textContent = '✅ Picked: ' + g.away + ' at ' + g.home + ' — ' + fmtCT(g.startTime) +
+        (g.label ? ' (' + g.label + ')' : '') + '. Home team goes across the top, away team down the side.';
+      toast('Game picked — board filled in.');
+    });
+  });
+}
+function updatePickerVisibility() {
+  var has = !!SCHEDULE_SPORTS[$('newSport').value];
+  $('gamePicker').style.display = has ? '' : 'none';
+  if (!has) { pickedGame = null; $('pickedGameNote').textContent = ''; }
+}
+$('newSport').addEventListener('change', function () {
+  pickedGame = null;
+  scheduleGames = [];
+  $('gameList').innerHTML = '';
+  $('pickedGameNote').textContent = '';
+  updatePickerVisibility();
+});
+$('gameFilter').addEventListener('input', renderGameList);
+$('btnLoadGames').addEventListener('click', function () {
+  var sport = SCHEDULE_SPORTS[$('newSport').value];
+  if (!sport) return;
+  $('gameList').innerHTML = '<p class="muted">Loading games…</p>';
+  api('/api/schedule?sport=' + sport).then(function (d) {
+    scheduleGames = d.games || [];
+    if (!scheduleGames.length) {
+      $('gameList').innerHTML = '<p class="muted">' + esc(d.error ||
+        (sport === 'mlb'
+          ? 'No baseball games posted yet — the schedule posts closer to spring training. You can still create the board manually below.'
+          : 'No upcoming games found. You can still create the board manually below.')) + '</p>';
+      return;
+    }
+    renderGameList();
+  }).catch(function (e) {
+    $('gameList').innerHTML = '<p class="muted">' + esc(e.message) + ' You can still create the board manually below.</p>';
+  });
+});
+updatePickerVisibility();
+
 $('btnCreateBoard').addEventListener('click', function () {
   api('/api/admin/boards', { method: 'POST', body: {
     type: $('newType').value, sport: $('newSport').value, title: $('newTitle').value,
-    teamTop: $('newTeamTop').value, teamSide: $('newTeamSide').value
+    teamTop: $('newTeamTop').value, teamSide: $('newTeamSide').value,
+    gameTime: pickedGame ? pickedGame.startTime : null,
+    gameLabel: pickedGame ? pickedGame.label : null
   }}).then(function (d) {
     toast('Board created.');
     $('newTitle').value = ''; $('newTeamTop').value = ''; $('newTeamSide').value = '';
+    pickedGame = null; $('pickedGameNote').textContent = '';
     loadBoards().then(function () { openBoard(d.board.id); });
     loadCollector();
   }).catch(function (e) { toast(e.message); });
