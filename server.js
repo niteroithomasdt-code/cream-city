@@ -672,8 +672,16 @@ async function handleApi(req, res, url) {
           outstanding: (agg.sold - agg.paid_count) * b.price,
         };
       });
+      const signedUp = db.prepare(
+        `SELECT u.id, u.email, u.display_name, u.created_at,
+                COUNT(c.id) AS squares
+         FROM users u LEFT JOIN claims c ON c.user_id = u.id
+         GROUP BY u.id ORDER BY u.created_at DESC`).all().map(u => ({
+          userId: u.id, email: u.email, displayName: u.display_name,
+          createdAt: u.created_at, squares: u.squares,
+        }));
       return sendJson(res, 200, {
-        customers: Object.values(customers), boards, collected, outstanding,
+        customers: Object.values(customers), boards, collected, outstanding, signedUp,
       });
     }
   }
@@ -923,6 +931,9 @@ const HTML = `<!DOCTYPE html>
         <div><label>Team / name down the side</label><input id="newTeamSide" placeholder="e.g. Bengals"></div>
       </div>
       <button class="btn-gold" id="btnCreateBoard">Create Board</button>
+
+      <h3 style="margin-top:22px">Signed-up customers</h3>
+      <div id="signedUpList"></div>
 
       <h3 style="margin-top:22px">Payment collector</h3>
       <div id="collectorSummary"></div>
@@ -1228,6 +1239,18 @@ function loadCollector() {
         return '<p class="muted">' + esc(b.title) + ': ' + b.sold + '/' + b.sellable + ' sold • collected ' +
           money(b.collected) + ' • outstanding ' + money(b.outstanding) + '</p>';
       }).join('');
+    var su = d.signedUp || [];
+    if (!su.length) {
+      $('signedUpList').innerHTML = '<p class="muted">Nobody has signed up yet.</p>';
+    } else {
+      var sh = '<table class="list"><tr><th>Customer</th><th>Signed up</th><th>Squares</th></tr>';
+      su.forEach(function (u) {
+        sh += '<tr><td><b>' + esc(u.displayName) + '</b><br><span class="muted">' + esc(u.email) + '</span></td>' +
+          '<td>' + new Date(u.createdAt).toLocaleDateString() + '</td><td>' + u.squares + '</td></tr>';
+      });
+      $('signedUpList').innerHTML = sh + '</table>' +
+        '<p class="muted">' + su.length + ' customer(s) signed up. Customers appear here as soon as they create an account, even before they pick squares.</p>';
+    }
     if (!d.customers.length) {
       $('collectorList').innerHTML = '<p class="muted">No customers have picked squares yet.</p>';
       return;
