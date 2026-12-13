@@ -2656,7 +2656,7 @@ function payLine(amount) {
   if (!m) return 'Pay the house ' + money(amount) + '.';
   var line = 'Send ' + money(amount) + ' via ' + m.method + ' to ' + m.destination +
     ' — put your display name in the memo.';
-  var link = methods.filter(function (x) { return /^https?:\/\//i.test(x.destination); })[0];
+  var link = methods.filter(function (x) { return (x.destination.indexOf('http://') === 0 || x.destination.indexOf('https://') === 0); })[0];
   if (link) line += ' Or tap "Pay with ' + link.method + '" in How to Pay and enter ' + money(amount) + '.';
   return line;
 }
@@ -2691,7 +2691,7 @@ function renderPayment() {
   if (p.methods && p.methods.length) {
     var hasMemoMethod = false;
     p.methods.forEach(function (m) {
-      if (/^https?:\/\//i.test(m.destination)) {
+      if ((m.destination.indexOf('http://') === 0 || m.destination.indexOf('https://') === 0)) {
         html += '<div style="margin-top:12px">' +
           (p.owed > 0
             ? '<p><b>Pay ' + money(p.owed) + ' with ' + esc(m.method) + '</b> — enter ' +
@@ -2760,7 +2760,7 @@ function loadCollector() {
       }).join('');
     (d.contests || []).forEach(function (c) {
       $('collectorSummary').innerHTML += '<p class="muted">' +
-        (c.kind === 'pickem' ? 'Pick\'em' : 'Parlay') + ' — ' + esc(c.title) + ': ' +
+        (c.kind === 'pickem' ? 'Pick\\'em' : 'Parlay') + ' — ' + esc(c.title) + ': ' +
         c.entries + ' entered • pot ' + money(c.pot) + ' • collected ' + money(c.collected) +
         ' • outstanding ' + money(c.outstanding) + '</p>';
     });
@@ -2877,9 +2877,10 @@ $('btnBack').addEventListener('click', function () {
   loadBoards();
 });
 $('btnHouse').addEventListener('click', function () {
-  $('houseCard').classList.toggle('hidden');
+  $('houseCard').classList.remove('hidden');
   if (state.admin) loadCollector();
   $('houseCard').scrollIntoView({ behavior: 'smooth' });
+  if (!state.admin) { try { $('housePass').focus(); } catch (e) {} }
 });
 $('btnHouseLogin').addEventListener('click', function () {
   showErr('houseErr', '');
@@ -3062,7 +3063,7 @@ Array.prototype.forEach.call(document.querySelectorAll('#tabRow [data-tab]'), fu
 
 function spreadText(g) {
   if (g.spread == null) return 'No line posted';
-  if (g.spread === 0) return 'Pick\'em (even)';
+  if (g.spread === 0) return 'Pick\\'em (even)';
   var fav = g.spread < 0 ? g.home : g.away;
   return fav + ' ' + (-Math.abs(g.spread)) + ' • ' +
     (g.spread < 0 ? g.away : g.home) + ' +' + Math.abs(g.spread);
@@ -3073,7 +3074,7 @@ function loadContests(kind) {
     contestState[kind] = d.contests;
     var listEl = $(kind + 'List');
     if (!d.contests.length) {
-      listEl.innerHTML = '<p class="muted">No ' + (kind === 'pickem' ? 'pick\'em tickets' : 'parlay contests') +
+      listEl.innerHTML = '<p class="muted">No ' + (kind === 'pickem' ? 'pick\\'em tickets' : 'parlay contests') +
         ' yet. The house creates them in House View.</p>';
       $(kind + 'Detail').innerHTML = '';
       return;
@@ -3344,7 +3345,7 @@ function renderFantasy(l) {
     html += '<div class="winners" style="display:block"><h3>🎲 Draft — Round ' + l.draft.round +
       ', Pick ' + l.draft.pickNo + ' of ' + l.draft.totalPicks + '</h3>' +
       '<div class="w">On the clock: <b>' + esc(l.draft.onClockName || '') + '</b>' +
-      (l.draft.onClockTeamId === l.myTeamId ? ' — that\'s YOU, pick below!' : '') + '</div></div>';
+      (l.draft.onClockTeamId === l.myTeamId ? ' — that\\'s YOU, pick below!' : '') + '</div></div>';
     var iPick = l.draft.onClockTeamId === l.myTeamId || state.admin;
     if (iPick) {
       html += '<div class="row"><input id="ffSearch" placeholder="Search players…">' +
@@ -3417,7 +3418,7 @@ function renderFantasy(l) {
   }
   if (state.admin) {
     html += '<h3>House: enter weekly team points</h3>' +
-      '<p class="muted">Points come from the house\'s scoring source; standings and matchups compute automatically.</p>' +
+      '<p class="muted">Points come from the house\\'s scoring source; standings and matchups compute automatically.</p>' +
       '<div class="row"><select id="ffScoreTeam">' + l.teams.map(function (t) {
         return '<option value="' + t.id + '">' + esc(t.teamName) + '</option>';
       }).join('') + '</select>' +
@@ -3439,7 +3440,7 @@ function renderFantasy(l) {
   if (joinBtn) joinBtn.addEventListener('click', function () {
     api('/api/fantasy/' + l.id + '/join', { method: 'POST', body: { teamName: $('ffTeamName').value } })
       .then(function () {
-        toast('You\'re in! ' + payLine(l.entryFee)); loadPaymentInfo();
+        toast('You\\'re in! ' + payLine(l.entryFee)); loadPaymentInfo();
         loadFantasy(); if (state.admin) loadCollector();
       })
       .catch(function (e) { toast(e.message); });
@@ -3530,7 +3531,7 @@ $('btnCreatePickem').addEventListener('click', function () {
   api('/api/admin/pickem', { method: 'POST', body: {
     week: Number($('pkWeek').value) || null, entryFee: Number($('pkFee').value) || 10
   }}).then(function (d) {
-    toast('Pick\'em created: ' + d.contest.title);
+    toast('Pick\\'em created: ' + d.contest.title);
     showTab('pickem'); loadCollector();
   }).catch(function (e) { toast(e.message); });
 });
