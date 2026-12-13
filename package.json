@@ -1,0 +1,1 @@
+{"description":"Cream City — community sports squares boards. Zero dependencies, Node 24 built-ins only.","engines":{"node":">=24"},"main":"server.js","name":"cream-city","private":true,"scripts":{"start":"node server.js"},"version":"1.0.0"}
