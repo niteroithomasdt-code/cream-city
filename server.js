@@ -354,14 +354,28 @@ function cleanText(v, max) {
 /* ---------------- House payment settings ----------------
  * Where customers send money (tracked manually, never processed here).
  * Stored in settings so the house can change it without a code change.
- * Seeded once: Zelle to the house email; second method empty so e.g.
- * Cash App can be added later from House View. */
+ * Seeded once: Zelle to the house email (method 1) and the house Jim
+ * payment link (method 2). Jim is filled in only if slot 2 is empty,
+ * guarded by a one-time flag so a later house edit/clear is never
+ * overwritten or re-seeded on boot. */
 (function seedPaymentSettings() {
   const seed = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
   seed.run('pay_method_1', 'Zelle');
   seed.run('pay_dest_1', 'niteroithomasdt@gmail.com');
   seed.run('pay_method_2', '');
   seed.run('pay_dest_2', '');
+  const get = db.prepare('SELECT value FROM settings WHERE key = ?');
+  const set = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ' +
+    'ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+  if (!get.get('pay_jim_seeded')) {
+    const m2 = get.get('pay_method_2');
+    const d2 = get.get('pay_dest_2');
+    if ((!m2 || !m2.value) && (!d2 || !d2.value)) {
+      set.run('pay_method_2', 'Jim');
+      set.run('pay_dest_2', 'https://pay.jim.com/jim_niteroi-dwayne-thomas');
+    }
+    set.run('pay_jim_seeded', '1');
+  }
 })();
 function getSetting(key) {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
@@ -2325,14 +2339,14 @@ const HTML = `<!DOCTYPE html>
       <div id="signedUpList"></div>
 
       <h3 style="margin-top:22px">Payment instructions (shown to customers)</h3>
-      <p class="muted">Where customers send money. Fill in the second one later if you add Cash App — leave it blank for now.</p>
+      <p class="muted">Where customers send money. A payment link (https://…) shows customers a tappable pay button.</p>
       <div class="row">
         <div><label>Method 1</label><input id="payMethod1" placeholder="e.g. Zelle"></div>
         <div><label>Send to</label><input id="payDest1" placeholder="email, phone, or $Cashtag"></div>
       </div>
       <div class="row">
-        <div><label>Method 2 (optional)</label><input id="payMethod2" placeholder="e.g. Cash App"></div>
-        <div><label>Send to</label><input id="payDest2" placeholder="$Cashtag"></div>
+        <div><label>Method 2 (optional)</label><input id="payMethod2" placeholder="e.g. Jim"></div>
+        <div><label>Send to</label><input id="payDest2" placeholder="payment link, $Cashtag, email…"></div>
       </div>
       <button class="btn-gold" id="btnSavePaySettings">Save Payment Instructions</button>
 
@@ -2637,10 +2651,14 @@ function squareTapped(b, sq) {
 }
 
 function payLine(amount) {
-  var m = state.payment && state.payment.methods && state.payment.methods[0];
+  var methods = (state.payment && state.payment.methods) || [];
+  var m = methods[0];
   if (!m) return 'Pay the house ' + money(amount) + '.';
-  return 'Send ' + money(amount) + ' via ' + m.method + ' to ' + m.destination +
+  var line = 'Send ' + money(amount) + ' via ' + m.method + ' to ' + m.destination +
     ' — put your display name in the memo.';
+  var link = methods.filter(function (x) { return /^https?:\/\//i.test(x.destination); })[0];
+  if (link) line += ' Or tap "Pay with ' + link.method + '" in How to Pay and enter ' + money(amount) + '.';
+  return line;
 }
 function copyDest(dest, btn) {
   function done() { if (btn) { btn.textContent = 'Copied!'; setTimeout(function () { btn.textContent = 'Copy'; }, 1600); } }
@@ -2671,11 +2689,26 @@ function renderPayment() {
   }
   if (p.paidTotal > 0) html += '<p class="muted">Paid so far: ' + money(p.paidTotal) + '</p>';
   if (p.methods && p.methods.length) {
+    var hasMemoMethod = false;
     p.methods.forEach(function (m) {
-      html += '<p style="margin-top:10px">Send via <b>' + esc(m.method) + '</b> to <b>' + esc(m.destination) + '</b> ' +
-        '<button class="btn-ghost btn-sm" data-copy="' + esc(m.destination) + '">Copy</button></p>';
+      if (/^https?:\/\//i.test(m.destination)) {
+        html += '<div style="margin-top:12px">' +
+          (p.owed > 0
+            ? '<p><b>Pay ' + money(p.owed) + ' with ' + esc(m.method) + '</b> — enter ' +
+              money(p.owed) + ' on the ' + esc(m.method) + ' page.</p>'
+            : '<p><b>Pay with ' + esc(m.method) + '</b> when you owe.</p>') +
+          '<p><a class="btn-gold" style="display:inline-block;text-decoration:none;padding:10px 18px;border-radius:10px" ' +
+          'href="' + esc(m.destination) + '" target="_blank" rel="noopener noreferrer">Pay with ' +
+          esc(m.method) + '</a> ' +
+          '<button class="btn-ghost btn-sm" data-copy="' + esc(m.destination) + '">Copy link</button></p>' +
+          '<p class="muted">On ' + esc(m.method) + ', use the same name/email as your Cream City account if asked.</p></div>';
+      } else {
+        hasMemoMethod = true;
+        html += '<p style="margin-top:10px">Send via <b>' + esc(m.method) + '</b> to <b>' + esc(m.destination) + '</b> ' +
+          '<button class="btn-ghost btn-sm" data-copy="' + esc(m.destination) + '">Copy</button></p>';
+      }
     });
-    html += '<p class="muted">' + esc(p.memoNote) + '</p>';
+    if (hasMemoMethod) html += '<p class="muted">' + esc(p.memoNote) + '</p>';
   } else {
     html += '<p class="muted">Ask the house where to send payment.</p>';
   }
