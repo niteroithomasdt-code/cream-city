@@ -86,6 +86,10 @@ CREATE TABLE IF NOT EXISTS settings (
   const cols = db.prepare('PRAGMA table_info(boards)').all().map(c => c.name);
   if (!cols.includes('game_time')) db.exec('ALTER TABLE boards ADD COLUMN game_time TEXT');
   if (!cols.includes('game_label')) db.exec('ALTER TABLE boards ADD COLUMN game_label TEXT');
+  const claimCols = db.prepare('PRAGMA table_info(claims)').all().map(c => c.name);
+  if (!claimCols.includes('is_free')) {
+    db.exec('ALTER TABLE claims ADD COLUMN is_free INTEGER NOT NULL DEFAULT 0');
+  }
 })();
 
 /* ---------------- Board constants ---------------- */
@@ -273,7 +277,7 @@ function computeWinners(board) {
 
 function boardDetail(board, viewer) {
   const claims = db.prepare(
-    `SELECT c.id, c.square, c.user_id, c.paid, c.pay_method, u.display_name
+    `SELECT c.id, c.square, c.user_id, c.paid, c.pay_method, c.is_free, u.display_name
      FROM claims c JOIN users u ON u.id = c.user_id WHERE c.board_id = ?`).all(board.id);
   const admin = viewer && viewer.admin;
   return {
@@ -297,7 +301,9 @@ function boardDetail(board, viewer) {
       ? MAIN_PAYOUTS.map(p => [Math.round(p[0] * board.price / MAIN_PRICE), Math.round(p[1] * board.price / MAIN_PRICE)])
       : SHOTGUN_PAYOUTS.map(p => Math.round(p * board.price / SHOTGUN_PRICE)),
     pot: (squareCount(board) - 1) * board.price,
-    sold: claims.length,
+    sold: claims.filter(c => !c.is_free).length,
+    freeSquares: claims.filter(c => c.is_free).length,
+    claimed: claims.length,
     totalSquares: squareCount(board),
     // Community visibility: everyone signed in sees WHO holds each taken
     // square (display name). Emails and payment details stay private:
@@ -306,11 +312,14 @@ function boardDetail(board, viewer) {
       square: c.square,
       name: c.display_name,
       mine: !!(viewer && viewer.user && viewer.user.id === c.user_id),
-      paid: (admin || (viewer && viewer.user && viewer.user.id === c.user_id)) ? !!c.paid : undefined,
+      free: !!c.is_free,
+      paid: c.is_free ? true
+        : (admin || (viewer && viewer.user && viewer.user.id === c.user_id)) ? !!c.paid : undefined,
       payMethod: admin ? c.pay_method : undefined,
       claimId: admin ? c.id : undefined,
     })),
     winners: computeWinners(board),
+    freeSquare: viewer && viewer.user ? freeSquareStatus(viewer.user.id) : null,
   };
 }
 
@@ -399,10 +408,11 @@ function userBalance(userId) {
   const items = [];
   let owed = 0, paidTotal = 0;
   const squares = db.prepare(
-    `SELECT b.title, b.price, c.square, c.paid
+    `SELECT b.title, b.price, c.square, c.paid, c.is_free
      FROM claims c JOIN boards b ON b.id = c.board_id
      WHERE c.user_id = ? ORDER BY b.id, c.square`).all(userId);
   for (const s of squares) {
+    if (s.is_free) continue; // Omega bonus square: nothing owed, nothing paid
     if (s.paid) paidTotal += s.price;
     else { owed += s.price; items.push({ label: s.title + ' — square #' + (s.square + 1), amount: s.price }); }
   }
@@ -1557,8 +1567,11 @@ async function handleContests(req, res, url, parts, body, user, admin) {
 
 /* ---------------- Slots (PLAY MONEY ONLY) ----------------
  * Fake credits for fun. No real-money wagering, no house payouts,
- * no connection to the payment collector / Zelle / Jim. Balances are
- * server-side per signed-up customer; spins are decided on the server. */
+ * no connection to the payment collector / Zelle / Jim for spins.
+ * Balances are server-side per signed-up customer; spins are decided
+ * on the server. One bonus (Jango, Dec 15, 2026): three Omegas wins
+ * ONE free square on the open board (banked if no board is open).
+ * Free squares are marked FREE and never enter owed/collected math. */
 db.exec(`
 CREATE TABLE IF NOT EXISTS slot_accounts (
   user_id INTEGER PRIMARY KEY REFERENCES users(id),
@@ -1570,6 +1583,142 @@ CREATE TABLE IF NOT EXISTS slot_accounts (
   updated_at INTEGER NOT NULL DEFAULT 0
 );
 `);
+db.exec(`
+CREATE TABLE IF NOT EXISTS free_square_credits (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending','redeemed','cancelled')),
+  board_id INTEGER REFERENCES boards(id),
+  claim_id INTEGER REFERENCES claims(id),
+  created_at INTEGER NOT NULL,
+  redeemed_at INTEGER,
+  cancelled_at INTEGER
+);
+`);
+/* Weekly limits (Jango confirmed Dec 15, 2026: "6 spins once a
+ * week, house eats the square"). Each player gets 6 spins per week
+ * total and can win the Omega free square at most once per week
+ * (week starts Monday, America/Chicago). The house absorbs the free
+ * square: it is marked FREE and $0 is owed in the collector. */
+const SLOT_WEEKLY_SPIN_LIMIT = 6;
+const SLOT_WEEKLY_FREE_SQUARE_LIMIT = 1;
+db.exec(`
+CREATE TABLE IF NOT EXISTS slot_weekly (
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  week_key TEXT NOT NULL,
+  spins INTEGER NOT NULL DEFAULT 0,
+  omega_hits INTEGER NOT NULL DEFAULT 0,
+  free_square_wins INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, week_key)
+);
+`);
+function slotWeekKey(now) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit',
+    weekday: 'short',
+  }).formatToParts(now || new Date());
+  const get = t => parts.find(x => x.type === t).value;
+  const dow = { Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6 }[get('weekday')];
+  const monday = new Date(Date.UTC(+get('year'), +get('month') - 1, +get('day') - dow));
+  return monday.toISOString().slice(0, 10);
+}
+function slotWeekly(userId) {
+  const weekKey = slotWeekKey();
+  const row = db.prepare(
+    'SELECT * FROM slot_weekly WHERE user_id = ? AND week_key = ?'
+  ).get(userId, weekKey);
+  return {
+    weekKey,
+    spinsThisWeek: row ? row.spins : 0,
+    omegaHitsThisWeek: row ? row.omega_hits : 0,
+    freeSquareWinsThisWeek: row ? row.free_square_wins : 0,
+    spinLimit: SLOT_WEEKLY_SPIN_LIMIT,
+    spinsRemaining: Math.max(0, SLOT_WEEKLY_SPIN_LIMIT - (row ? row.spins : 0)),
+    freeSquareLimit: SLOT_WEEKLY_FREE_SQUARE_LIMIT,
+    freeSquaresRemaining: Math.max(0, SLOT_WEEKLY_FREE_SQUARE_LIMIT - (row ? row.free_square_wins : 0)),
+    limitsEnforced: true,
+  };
+}
+function slotWeeklyRecordSpin(userId, omegaHit, freeSquareWon) {
+  db.prepare(
+    `INSERT INTO slot_weekly (user_id, week_key, spins, omega_hits, free_square_wins, updated_at)
+     VALUES (?, ?, 1, ?, ?, ?)
+     ON CONFLICT(user_id, week_key) DO UPDATE SET
+       spins = spins + 1,
+       omega_hits = omega_hits + excluded.omega_hits,
+       free_square_wins = free_square_wins + excluded.free_square_wins,
+       updated_at = excluded.updated_at`
+  ).run(userId, slotWeekKey(), omegaHit ? 1 : 0, freeSquareWon ? 1 : 0, Date.now());
+}
+function pendingFreeCredit(userId) {
+  return db.prepare(
+    "SELECT * FROM free_square_credits WHERE user_id = ? AND status = 'pending' ORDER BY id LIMIT 1"
+  ).get(userId) || null;
+}
+function newestOpenBoard() {
+  return db.prepare(
+    "SELECT * FROM boards WHERE status = 'open' ORDER BY id DESC LIMIT 1"
+  ).get() || null;
+}
+function hasFreeSquareOnOpenBoard(userId) {
+  const row = db.prepare(
+    `SELECT c.id FROM claims c JOIN boards b ON b.id = c.board_id
+     WHERE c.user_id = ? AND c.is_free = 1 AND b.status = 'open' LIMIT 1`
+  ).get(userId);
+  return !!row;
+}
+function freeSquareStatus(userId) {
+  const credit = pendingFreeCredit(userId);
+  const open = newestOpenBoard();
+  return {
+    pending: !!credit,
+    creditId: credit ? credit.id : null,
+    banked: !!credit && !open,
+    openBoard: open ? { id: open.id, title: open.title } : null,
+    hasFreeOnOpenBoard: hasFreeSquareOnOpenBoard(userId),
+  };
+}
+/* Award on Omega-Omega-Omega. One free square per person per board:
+ * a pending (unredeemed) credit or a free square already held on a
+ * currently open board blocks a second award; credits still pay. */
+function awardFreeSquare(userId) {
+  const open = newestOpenBoard();
+  if (slotWeekly(userId).freeSquareWinsThisWeek >= SLOT_WEEKLY_FREE_SQUARE_LIMIT) {
+    return {
+      awarded: false, banked: false, weeklyLimit: true,
+      message: 'Omega bonus! You already won your free square this week — ' +
+        'one per player per week, and the house eats that square. Credits paid, ' +
+        'no second free square. It resets Monday.',
+    };
+  }
+  if (pendingFreeCredit(userId)) {
+    return {
+      awarded: false, banked: !open,
+      message: 'Omega bonus! You already have a free square credit waiting — ' +
+        'pick your free square on the open board. Credits paid, no second free square.',
+    };
+  }
+  if (hasFreeSquareOnOpenBoard(userId)) {
+    return {
+      awarded: false, banked: false,
+      message: 'Omega bonus! You already have your free square on this board — ' +
+        'one per person per board. Credits paid.',
+    };
+  }
+  const info = db.prepare(
+    'INSERT INTO free_square_credits (user_id, status, created_at) VALUES (?, ?, ?)'
+  ).run(userId, 'pending', Date.now());
+  return {
+    awarded: true,
+    banked: !open,
+    creditId: Number(info.lastInsertRowid),
+    message: open
+      ? 'OMEGA BONUS! You won a FREE square — go to the Squares tab, open a board, and tap Use FREE square, then pick your square.'
+      : 'OMEGA BONUS! You won a FREE square. No board is open right now, so it is banked and ready when the next board opens.',
+  };
+}
 const SLOT_START = 1000;
 const SLOT_BETS = [5, 10, 25, 50, 100];
 const SLOT_SYMBOLS = [
@@ -1593,7 +1742,7 @@ function slotAccount(userId) {
   }
   return row;
 }
-function slotState(row) {
+function slotState(row, userId) {
   return {
     playMoney: true,
     balance: row.balance,
@@ -1612,6 +1761,8 @@ function slotState(row) {
       { label: 'Any two 7s', multiplier: 10 },
       { label: 'Any two cherries', multiplier: 3 },
     ],
+    freeSquare: userId ? freeSquareStatus(userId) : null,
+    weekly: userId ? slotWeekly(userId) : null,
   };
 }
 function slotPayout(reels) {
@@ -1631,7 +1782,7 @@ function handleSlots(req, res, parts, body, user) {
   if (!user) { sendJson(res, 401, { error: 'Sign in to play slots.' }); return true; }
   const row = slotAccount(user.id);
   if (parts.length === 2 && req.method === 'GET') {
-    sendJson(res, 200, slotState(row));
+    sendJson(res, 200, slotState(row, user.id));
     return true;
   }
   if (parts[2] === 'spin' && req.method === 'POST') {
@@ -1640,8 +1791,17 @@ function handleSlots(req, res, parts, body, user) {
       sendJson(res, 400, { error: 'Pick a bet: ' + SLOT_BETS.join(', ') + ' credits.' });
       return true;
     }
+    const weeklyBefore = slotWeekly(user.id);
+    if (weeklyBefore.spinsThisWeek >= SLOT_WEEKLY_SPIN_LIMIT) {
+      sendJson(res, 409, {
+        error: 'That is all 6 spins for this week (' + weeklyBefore.spinsThisWeek +
+          ' of ' + SLOT_WEEKLY_SPIN_LIMIT + ' used, 0 left). Spins reset Monday.',
+        balance: row.balance, weekly: weeklyBefore,
+      });
+      return true;
+    }
     if (row.balance < bet) {
-      sendJson(res, 409, { error: 'Not enough play credits for that bet.', balance: row.balance, canRefill: row.balance < SLOT_BETS[0] });
+      sendJson(res, 409, { error: 'Not enough play credits for that bet.', balance: row.balance, canRefill: row.balance < SLOT_BETS[0], weekly: weeklyBefore });
       return true;
     }
     const reels = [0, 1, 2].map(() => SLOT_STRIP[crypto.randomInt(0, SLOT_STRIP.length)]);
@@ -1653,10 +1813,20 @@ function handleSlots(req, res, parts, body, user) {
                 WHERE user_id = ?`)
       .run(balance, win, win, Date.now(), user.id);
     const labels = reels.map(k => SLOT_SYMBOLS.find(x => x.key === k).label);
+    const omegaBonus = reels.every(k => k === 'omega');
+    const freeSquare = omegaBonus ? awardFreeSquare(user.id) : null;
+    slotWeeklyRecordSpin(user.id, omegaBonus, !!(freeSquare && freeSquare.awarded));
+    if (freeSquare && freeSquare.awarded) {
+      broadcast({ type: 'free-square', name: user.display_name, banked: freeSquare.banked });
+    }
     sendJson(res, 200, {
       ok: true, playMoney: true, bet, reels, labels,
       multiplier: pay.multiplier, win, label: pay.label, balance,
       canRefill: balance < SLOT_BETS[0],
+      omegaBonus,
+      freeSquare,
+      freeSquareStatus: freeSquareStatus(user.id),
+      weekly: slotWeekly(user.id),
     });
     return true;
   }
@@ -1758,16 +1928,17 @@ async function handleApi(req, res, url) {
   if (parts[1] === 'my' && method === 'GET') {
     if (!user) return sendJson(res, 401, { error: 'Sign in first.' });
     const rows = db.prepare(
-      `SELECT c.id AS claim_id, c.square, c.paid, c.pay_method,
+      `SELECT c.id AS claim_id, c.square, c.paid, c.pay_method, c.is_free,
               b.id AS board_id, b.title, b.type, b.price, b.sport
        FROM claims c JOIN boards b ON b.id = c.board_id
        WHERE c.user_id = ? ORDER BY b.id, c.square`).all(user.id);
-    const owed = rows.filter(r => !r.paid).reduce((s, r) => s + r.price, 0);
-    const paidTotal = rows.filter(r => r.paid).reduce((s, r) => s + r.price, 0);
+    const owed = rows.filter(r => !r.paid && !r.is_free).reduce((s, r) => s + r.price, 0);
+    const paidTotal = rows.filter(r => r.paid && !r.is_free).reduce((s, r) => s + r.price, 0);
     const payment = paymentInfoFor(user);
     return sendJson(res, 200, {
       picks: rows, owed, paidTotal,
       totalOwed: payment.owed, payment,
+      freeSquare: freeSquareStatus(user.id),
     });
   }
 
@@ -1804,6 +1975,31 @@ async function handleApi(req, res, url) {
       if (square === board.house_square) return sendJson(res, 409, { error: 'That is the house square.' });
       const taken = db.prepare('SELECT id FROM claims WHERE board_id = ? AND square = ?').get(boardId, square);
       if (taken) return sendJson(res, 409, { error: 'That square is already purchased.' });
+      if (body.free) {
+        const credit = pendingFreeCredit(user.id);
+        if (!credit) {
+          return sendJson(res, 409, { error: 'No free square credit waiting. Hit three Omegas on Slots to win one.' });
+        }
+        const already = db.prepare(
+          'SELECT id FROM claims WHERE board_id = ? AND user_id = ? AND is_free = 1'
+        ).get(boardId, user.id);
+        if (already) {
+          return sendJson(res, 409, { error: 'You already have your free square on this board — one per person per board.' });
+        }
+        const info = db.prepare(
+          'INSERT INTO claims (board_id, square, user_id, paid, pay_method, is_free, created_at) VALUES (?, ?, ?, 1, ?, 1, ?)'
+        ).run(boardId, square, user.id, 'FREE — Omega bonus', Date.now());
+        db.prepare(
+          "UPDATE free_square_credits SET status = 'redeemed', board_id = ?, claim_id = ?, redeemed_at = ? WHERE id = ?"
+        ).run(boardId, Number(info.lastInsertRowid), Date.now(), credit.id);
+        broadcast({ type: 'claim', boardId, square, name: user.display_name, free: true });
+        return sendJson(res, 201, {
+          ok: true, free: true,
+          board: boardDetail(board, { user, admin }),
+          payment: paymentInfoFor(user),
+          freeSquare: freeSquareStatus(user.id),
+        });
+      }
       db.prepare('INSERT INTO claims (board_id, square, user_id, created_at) VALUES (?, ?, ?, ?)')
         .run(boardId, square, user.id, Date.now());
       broadcast({ type: 'claim', boardId, square, name: user.display_name });
@@ -1819,7 +2015,12 @@ async function handleApi(req, res, url) {
       const claim = db.prepare('SELECT * FROM claims WHERE board_id = ? AND square = ?').get(boardId, square);
       if (!claim) return sendJson(res, 404, { error: 'That square is not claimed.' });
       if (claim.user_id !== user.id) return sendJson(res, 403, { error: 'You can only remove your own picks.' });
-      if (claim.paid) return sendJson(res, 409, { error: 'That square is already paid — ask the house to release it.' });
+      if (claim.paid && !claim.is_free) return sendJson(res, 409, { error: 'That square is already paid — ask the house to release it.' });
+      if (claim.is_free) {
+        db.prepare(
+          "UPDATE free_square_credits SET status = 'pending', board_id = NULL, claim_id = NULL, redeemed_at = NULL WHERE claim_id = ? AND status = 'redeemed'"
+        ).run(claim.id);
+      }
       db.prepare('DELETE FROM claims WHERE id = ?').run(claim.id);
       broadcast({ type: 'unclaim', boardId, square });
       return sendJson(res, 200, { ok: true, board: boardDetail(board, { user, admin }) });
@@ -1962,6 +2163,12 @@ async function handleApi(req, res, url) {
         return sendJson(res, 200, { ok: true });
       }
       if (action === 'delete' && method === 'POST') {
+        db.prepare(
+          "UPDATE free_square_credits SET status = 'pending', board_id = NULL, claim_id = NULL, redeemed_at = NULL WHERE board_id = ? AND status = 'redeemed'"
+        ).run(boardId);
+        db.prepare(
+          'UPDATE free_square_credits SET board_id = NULL, claim_id = NULL WHERE board_id = ?'
+        ).run(boardId);
         db.prepare('DELETE FROM claims WHERE board_id = ?').run(boardId);
         db.prepare('DELETE FROM scores WHERE board_id = ?').run(boardId);
         db.prepare('DELETE FROM boards WHERE id = ?').run(boardId);
@@ -2025,6 +2232,12 @@ async function handleApi(req, res, url) {
         const square = parseInt(body.square, 10);
         const claim = db.prepare('SELECT * FROM claims WHERE board_id = ? AND square = ?').get(boardId, square);
         if (!claim) return sendJson(res, 404, { error: 'That square is not claimed.' });
+        if (claim.is_free) {
+          // House releasing a free square cancels the bonus credit too.
+          db.prepare(
+            "UPDATE free_square_credits SET status = 'cancelled', claim_id = NULL, cancelled_at = ? WHERE claim_id = ?"
+          ).run(Date.now(), claim.id);
+        }
         db.prepare('DELETE FROM claims WHERE id = ?').run(claim.id);
         broadcast({ type: 'unclaim', boardId, square });
         return sendJson(res, 200, { ok: true });
@@ -2033,6 +2246,9 @@ async function handleApi(req, res, url) {
         const square = parseInt(body.square, 10);
         const claim = db.prepare('SELECT * FROM claims WHERE board_id = ? AND square = ?').get(boardId, square);
         if (!claim) return sendJson(res, 404, { error: 'That square is not claimed.' });
+        if (claim.is_free) {
+          return sendJson(res, 409, { error: 'That is a FREE Omega bonus square — no payment to mark. Release it to cancel the bonus.' });
+        }
         const paid = body.paid ? 1 : 0;
         const methodNote = cleanText(body.method, 30);
         if (paid && /^cash$/i.test(methodNote)) {
@@ -2045,11 +2261,27 @@ async function handleApi(req, res, url) {
       }
     }
 
+    if (parts[2] === 'free-squares' && parts[3] === 'cancel' && method === 'POST') {
+      const creditId = parseInt(body.creditId, 10);
+      const credit = db.prepare('SELECT * FROM free_square_credits WHERE id = ?').get(creditId);
+      if (!credit) return sendJson(res, 404, { error: 'Free square credit not found.' });
+      if (credit.status === 'cancelled') return sendJson(res, 409, { error: 'That free square is already cancelled.' });
+      const claimId = credit.claim_id;
+      db.prepare(
+        "UPDATE free_square_credits SET status = 'cancelled', claim_id = NULL, cancelled_at = ? WHERE id = ?"
+      ).run(Date.now(), creditId);
+      if (credit.status === 'redeemed' && claimId) {
+        db.prepare('DELETE FROM claims WHERE id = ?').run(claimId);
+        if (credit.board_id) broadcast({ type: 'unclaim', boardId: credit.board_id });
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+
     if (parts[2] === 'collector' && method === 'GET') {
       const rows = db.prepare(
         `SELECT u.id AS user_id, u.email, u.display_name,
                 c.board_id, b.title AS board_title, b.price,
-                c.square, c.paid, c.pay_method
+                c.square, c.paid, c.pay_method, c.is_free
          FROM claims c JOIN users u ON u.id = c.user_id JOIN boards b ON b.id = c.board_id
          ORDER BY u.display_name, c.board_id, c.square`).all();
       const customers = {};
@@ -2063,21 +2295,24 @@ async function handleApi(req, res, url) {
         }
         const c = customers[r.user_id];
         c.squares += 1;
-        if (r.paid) { c.paidTotal += r.price; collected += r.price; }
+        if (r.is_free) { /* FREE Omega bonus: no owed, no collected */ }
+        else if (r.paid) { c.paidTotal += r.price; collected += r.price; }
         else { c.owed += r.price; outstanding += r.price; }
         c.claims.push({
           boardId: r.board_id, boardTitle: r.board_title, square: r.square,
-          price: r.price, paid: !!r.paid, payMethod: r.pay_method,
+          price: r.is_free ? 0 : r.price, paid: !!r.paid, payMethod: r.pay_method,
+          free: !!r.is_free,
         });
       }
       const boards = db.prepare('SELECT * FROM boards ORDER BY id DESC').all().map(b => {
         const agg = db.prepare(
-          `SELECT COUNT(*) AS sold,
-                  COALESCE(SUM(CASE WHEN paid = 1 THEN 1 ELSE 0 END), 0) AS paid_count
+          `SELECT COALESCE(SUM(CASE WHEN is_free = 0 THEN 1 ELSE 0 END), 0) AS sold,
+                  COALESCE(SUM(CASE WHEN is_free = 1 THEN 1 ELSE 0 END), 0) AS free_count,
+                  COALESCE(SUM(CASE WHEN paid = 1 AND is_free = 0 THEN 1 ELSE 0 END), 0) AS paid_count
            FROM claims WHERE board_id = ?`).get(b.id);
         return {
           id: b.id, title: b.title, type: b.type, price: b.price, status: b.status,
-          sold: agg.sold, sellable: squareCount(b) - 1,
+          sold: agg.sold, freeSquares: agg.free_count, sellable: squareCount(b) - 1,
           collected: agg.paid_count * b.price,
           outstanding: (agg.sold - agg.paid_count) * b.price,
         };
@@ -2112,8 +2347,25 @@ async function handleApi(req, res, url) {
           collected: l.paid_count * l.entry_fee,
           outstanding: (l.teams - l.paid_count) * l.entry_fee,
         }));
+      const freeSquares = db.prepare(
+        `SELECT f.id, f.status, f.created_at, f.redeemed_at, f.cancelled_at,
+                u.display_name, u.email,
+                b.title AS board_title, c.square
+         FROM free_square_credits f
+         JOIN users u ON u.id = f.user_id
+         LEFT JOIN boards b ON b.id = f.board_id
+         LEFT JOIN claims c ON c.id = f.claim_id
+         ORDER BY f.id DESC LIMIT 100`).all().map(f => ({
+          id: f.id, status: f.status,
+          displayName: f.display_name, email: f.email,
+          boardTitle: f.board_title || null,
+          square: f.square == null ? null : f.square,
+          createdAt: f.created_at, redeemedAt: f.redeemed_at,
+          banked: f.status === 'pending' && !newestOpenBoard(),
+        }));
       return sendJson(res, 200, {
         customers: Object.values(customers), boards, collected, outstanding, signedUp,
+        freeSquares,
         contests: contestRows, fantasy: fantasyRows,
         paymentMethods: paymentMethods(),
         paymentSettings: [1, 2].map(n => ({
@@ -2219,6 +2471,13 @@ const HTML = `<!DOCTYPE html>
                                  text-align: left; vertical-align: top; }
   .pill { display: inline-block; border-radius: 999px; padding: 2px 9px; font-size: 12px;
           font-weight: 800; }
+  td.sq.free { background: #fff3b0; color: #7a5200; outline: 2px solid #b8860b; outline-offset: -2px; }
+  .sg .cell.free { background: #fff3b0; color: #7a5200; outline: 2px solid #b8860b; outline-offset: -2px; }
+  .pill.free { background: #ffe98a; color: #7a5200; }
+  .free-banner { background: linear-gradient(135deg, #fff3b0, #ffd94d); color: #3d2f00;
+                 border: 2px solid #b8860b; border-radius: 12px; padding: 12px 14px;
+                 margin: 12px 0; font-weight: 800; }
+  .free-banner button { margin-top: 8px; }
   .pill.paid { background: #c9f2d6; color: #0e5c2e; }
   .pill.owes { background: #fde8e8; color: #8a0f0f; }
   #toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%) translateY(90px);
@@ -2337,8 +2596,10 @@ const HTML = `<!DOCTYPE html>
       <span><span class="sw" style="background:#dcefe2"></span>Purchased</span>
       <span><span class="sw" style="background:#ffd94d"></span>Your square</span>
       <span><span class="sw" style="background:#14261b"></span>House</span>
+      <span><span class="sw" style="background:#fff3b0"></span>FREE (Omega bonus)</span>
       <span><span class="sw" style="background:#ffe1e1"></span>Winner</span>
     </div>
+    <div class="free-banner hidden" id="freeSquareBanner"></div>
     <div id="boardGrid"></div>
     <p class="muted" id="boardHelp" style="margin-top:10px"></p>
     <div class="err" id="boardErr"></div>
@@ -2418,6 +2679,8 @@ const HTML = `<!DOCTYPE html>
       <div class="slot-title">🎰 CREAM CITY SLOTS</div>
       <div><span class="slot-playmoney">PLAY MONEY ONLY</span></div>
       <p style="margin-top:8px; font-size:14px; color:#eafff1">Credits are fake and have no cash value. No real-money wagering, no payouts — just for fun.</p>
+      <p style="margin-top:6px; font-size:16px; font-weight:900; color:#ffe98a">Ω Ω Ω wins a FREE square on the open board!</p>
+      <div class="free-banner hidden" id="slotFreeStatus" style="text-align:left"></div>
       <div class="slot-reels">
         <div class="slot-reel" id="reel0">7</div>
         <div class="slot-reel" id="reel1">Ω</div>
@@ -2425,6 +2688,7 @@ const HTML = `<!DOCTYPE html>
       </div>
       <div class="slot-msg" id="slotMsg">Pick your bet and hit SPIN!</div>
       <div class="slot-balance">Balance: <b id="slotBalance">—</b> play credits</div>
+      <div style="margin-top:4px; font-size:15px; font-weight:800; color:#ffe98a" id="slotWeekly"></div>
       <div class="slot-bets" id="slotBets"></div>
       <button class="slot-spin" id="btnSpin">SPIN</button>
       <button class="slot-refill hidden" id="btnRefill">Broke? Tap for 1,000 free play credits</button>
@@ -2432,7 +2696,7 @@ const HTML = `<!DOCTYPE html>
     </div>
     <h3>Paytable (times your bet)</h3>
     <table class="slot-pay" id="slotPaytable"></table>
-    <p class="muted" style="margin-top:8px">New players start with 1,000 free play credits. Run out and the free refill button appears. Your balance is saved to your account.</p>
+    <p class="muted" style="margin-top:8px">New players start with 1,000 free play credits. Run out and the free refill button appears. Your balance is saved to your account. Three Omegas (ΩΩΩ) also wins one FREE square on the open board — one per person per board and once a week; if no board is open it banks for the next board. Each player gets 6 spins a week, resetting Monday. Three 7s pays credits only.</p>
   </div>
 
   <!-- House / admin -->
@@ -2532,6 +2796,9 @@ const HTML = `<!DOCTYPE html>
       </div>
       <button class="btn-gold" id="btnSavePaySettings">Save Payment Instructions</button>
 
+      <h3 style="margin-top:22px">Free squares (Omega bonus)</h3>
+      <div id="freeSquareList"></div>
+
       <h3 style="margin-top:22px">Payment collector</h3>
       <div id="collectorSummary"></div>
       <div id="collectorList"></div>
@@ -2543,7 +2810,7 @@ const HTML = `<!DOCTYPE html>
 <div id="toast"></div>
 
 <script>
-var state = { user: null, admin: false, adminConfigured: true, boards: [], currentBoardId: null, authMode: 'signup', payment: null };
+var state = { user: null, admin: false, adminConfigured: true, boards: [], currentBoardId: null, authMode: 'signup', payment: null, freeArmed: false };
 function $(id) { return document.getElementById(id); }
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -2645,14 +2912,16 @@ function loadBoards() {
     state.boards = d.boards;
     var html = '';
     d.boards.forEach(function (b) {
-      var open = (b.totalSquares - 1) - b.sold;
+      var open = (b.totalSquares - 1) - (b.claimed != null ? b.claimed : b.sold);
       html += '<button class="boardlink" data-board="' + b.id + '">' +
         '<div class="t">' + esc(b.title) + '</div>' +
         '<div class="muted">' + esc(b.sportLabel) +
         (b.teamTop || b.teamSide ? ' • ' + esc(b.teamTop) + ' vs ' + esc(b.teamSide) : '') +
         (b.gameTime ? ' • 🕐 ' + esc(fmtCT(b.gameTime)) : '') +
         ' • ' + money(b.price) + '/square • ' + money(b.pot) + ' pot</div>' +
-        '<div class="muted">' + b.sold + ' purchased • ' + open + ' open • 1 house square' +
+        '<div class="muted">' + b.sold + ' purchased' +
+        (b.freeSquares ? ' • ' + b.freeSquares + ' FREE' : '') +
+        ' • ' + open + ' open • 1 house square' +
         (b.status !== 'open' ? ' • CLOSED' : '') +
         (b.numbersTop || b.numbers ? ' • numbers drawn' : '') + '</div></button>';
     });
@@ -2705,13 +2974,15 @@ function renderBoard(b) {
   state.currentBoardId = b.id;
   $('boardCard').classList.remove('hidden');
   $('boardTitle').textContent = b.title;
-  var open = (b.totalSquares - 1) - b.sold;
+  var open = (b.totalSquares - 1) - (b.claimed != null ? b.claimed : b.sold);
   $('boardMeta').textContent = b.sportLabel +
     (b.teamTop || b.teamSide ? ' • ' + b.teamTop + ' (top) vs ' + b.teamSide + ' (side)' : '') +
     (b.gameTime ? ' • 🕐 ' + fmtCT(b.gameTime) + (b.gameLabel ? ' (' + b.gameLabel + ')' : '') : '') +
     ' • ' + money(b.price) + ' a square • ' + money(b.pot) + ' pot • ' +
-    b.sold + ' purchased, ' + open + ' open' + (b.status !== 'open' ? ' • CLOSED' : '');
+    b.sold + ' purchased' + (b.freeSquares ? ', ' + b.freeSquares + ' FREE' : '') +
+    ', ' + open + ' open' + (b.status !== 'open' ? ' • CLOSED' : '');
   renderWinners(b);
+  renderFreeBanner(b);
   var bySquare = {};
   b.claims.forEach(function (c) { bySquare[c.square] = c; });
   var wins = winnerSquares(b);
@@ -2739,9 +3010,9 @@ function renderBoard(b) {
     html += '<div class="shotgun">';
     for (var i = 0; i < 10; i++) {
       var claim = bySquare[i];
-      var cls = 'cell' + (i === b.houseSquare ? ' house' : claim ? (claim.mine ? ' mine' : ' taken') : ' open') +
+      var cls = 'cell' + (i === b.houseSquare ? ' house' : claim ? (claim.free ? ' free' : claim.mine ? ' mine' : ' taken') : ' open') +
         (wins[i] ? ' winner' : '');
-      var label = i === b.houseSquare ? 'HOUSE' : claim ? esc(claim.name) : 'OPEN';
+      var label = i === b.houseSquare ? 'HOUSE' : claim ? esc(claim.name) + (claim.free ? ' FREE' : '') : 'OPEN';
       html += '<div class="sg"><div class="num">' + (b.numbers ? b.numbers[i] : '?') + '</div>' +
         '<div class="' + cls + '" data-sq="' + i + '">' + label + '</div></div>';
     }
@@ -2765,10 +3036,33 @@ function renderBoard(b) {
 }
 
 function cellHtml(b, sq, claim, isWinner, tag) {
-  var cls = 'sq ' + (sq === b.houseSquare ? 'house' : claim ? (claim.mine ? 'mine' : 'taken') : 'open') +
+  var cls = 'sq ' + (sq === b.houseSquare ? 'house' : claim ? (claim.free ? 'free' : claim.mine ? 'mine' : 'taken') : 'open') +
     (isWinner ? ' winner' : '');
-  var label = sq === b.houseSquare ? 'HOUSE' : claim ? esc(claim.name) : '';
+  var label = sq === b.houseSquare ? 'HOUSE' : claim ? esc(claim.name) + (claim.free ? ' FREE' : '') : '';
   return '<' + tag + ' class="' + cls + '" data-sq="' + sq + '">' + label + '</' + tag + '>';
+}
+
+function renderFreeBanner(b) {
+  var el = $('freeSquareBanner');
+  var fs = b.freeSquare;
+  if (!fs || !fs.pending || b.status !== 'open') {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    if (!fs || !fs.pending) state.freeArmed = false;
+    return;
+  }
+  el.classList.remove('hidden');
+  el.innerHTML = 'ΩΩΩ BONUS: You have a FREE square credit!' +
+    '<div style="font-weight:600; margin-top:4px">' +
+    (state.freeArmed
+      ? 'Now tap any open square below to claim it FREE. Nothing owed.'
+      : 'Tap the button, then pick your square. Nothing owed.') +
+    '</div><button class="btn-green btn-sm" id="btnUseFree">' +
+    (state.freeArmed ? 'Cancel — buy normally instead' : 'Use my FREE square') + '</button>';
+  $('btnUseFree').addEventListener('click', function () {
+    state.freeArmed = !state.freeArmed;
+    renderFreeBanner(b);
+  });
 }
 
 function openBoard(id) {
@@ -2781,6 +3075,14 @@ function openBoard(id) {
 function squareTapped(b, sq) {
   showErr('boardErr', '');
   var claim = b.claims.filter(function (c) { return c.square === sq; })[0];
+  if (state.admin && claim && claim.free) {
+    if (window.confirm('Square held by ' + claim.name + ' — FREE Omega bonus square, nothing owed. Release it and cancel the bonus?')) {
+      api('/api/admin/boards/' + b.id + '/cancel-claim', { method: 'POST', body: { square: sq } })
+        .then(function () { toast('Free square released and bonus cancelled.'); loadBoards(); loadCollector(); })
+        .catch(function (e) { showErr('boardErr', e.message); });
+    }
+    return;
+  }
   if (state.admin && claim) {
     var action = window.prompt(
       'Square held by ' + claim.name + (claim.paid ? ' (PAID' + (claim.payMethod ? ' via ' + claim.payMethod : '') + ')' : ' (UNPAID)') +
@@ -2813,14 +3115,29 @@ function squareTapped(b, sq) {
   if (!state.user) { toast('Sign up or sign in to pick a square.'); window.scrollTo(0, 0); return; }
   if (sq === b.houseSquare) { toast('That is the house square.'); return; }
   if (claim && claim.mine) {
-    if (window.confirm('Remove your pick from this square?')) {
+    if (window.confirm(claim.free
+      ? 'Remove your FREE square? Your free square credit goes back to waiting so you can pick another square.'
+      : 'Remove your pick from this square?')) {
       api('/api/boards/' + b.id + '/unclaim', { method: 'POST', body: { square: sq } })
-        .then(function (d) { renderBoard(d.board); loadBoards(); })
+        .then(function (d) { state.freeArmed = false; renderBoard(d.board); loadBoards(); })
         .catch(function (e) { showErr('boardErr', e.message); });
     }
     return;
   }
   if (claim) { toast('That square is already purchased by ' + claim.name + '.'); return; }
+  if (state.freeArmed && b.freeSquare && b.freeSquare.pending) {
+    if (window.confirm('Claim this square FREE with your Omega bonus? Nothing owed.')) {
+      api('/api/boards/' + b.id + '/claim', { method: 'POST', body: { square: sq, free: true } })
+        .then(function (d) {
+          state.freeArmed = false;
+          renderBoard(d.board); loadBoards();
+          if (d.payment) { state.payment = d.payment; renderPayment(); }
+          toast('FREE square is yours. Nothing owed!');
+        })
+        .catch(function (e) { showErr('boardErr', e.message); loadBoards(); });
+    }
+    return;
+  }
   if (window.confirm('Buy this square for ' + money(b.price) + '?')) {
     api('/api/boards/' + b.id + '/claim', { method: 'POST', body: { square: sq } })
       .then(function (d) {
@@ -2917,8 +3234,10 @@ function loadMyPicks() {
     if (!d.picks.length) { $('myList').innerHTML = '<p class="muted">No squares yet — pick one from a board above.</p>'; return; }
     var html = '<table class="list"><tr><th>Board</th><th>Square</th><th>Price</th><th>Status</th></tr>';
     d.picks.forEach(function (p) {
-      html += '<tr><td>' + esc(p.title) + '</td><td>#' + (p.square + 1) + '</td><td>' + money(p.price) + '</td><td>' +
-        (p.paid ? '<span class="pill paid">PAID</span>' : '<span class="pill owes">OWES</span>') + '</td></tr>';
+      html += '<tr><td>' + esc(p.title) + '</td><td>#' + (p.square + 1) + '</td><td>' +
+        (p.is_free ? 'FREE' : money(p.price)) + '</td><td>' +
+        (p.is_free ? '<span class="pill free">FREE Ω</span>'
+          : p.paid ? '<span class="pill paid">PAID</span>' : '<span class="pill owes">OWES</span>') + '</td></tr>';
     });
     $('myList').innerHTML = html + '</table>';
     $('myCard').scrollIntoView({ behavior: 'smooth' });
@@ -2938,7 +3257,8 @@ function loadCollector() {
           d.paymentMethods.map(function (m) { return esc(m.method) + ' to ' + esc(m.destination); }).join(' or ') + '.</p>'
         : '<p class="muted">No payment destination set — customers see "ask the house".</p>') +
       d.boards.map(function (b) {
-        return '<p class="muted">' + esc(b.title) + ': ' + b.sold + '/' + b.sellable + ' sold • collected ' +
+        return '<p class="muted">' + esc(b.title) + ': ' + b.sold + '/' + b.sellable + ' sold' +
+          (b.freeSquares ? ' • ' + b.freeSquares + ' FREE' : '') + ' • collected ' +
           money(b.collected) + ' • outstanding ' + money(b.outstanding) + '</p>';
       }).join('');
     (d.contests || []).forEach(function (c) {
@@ -2964,6 +3284,32 @@ function loadCollector() {
       $('signedUpList').innerHTML = sh + '</table>' +
         '<p class="muted">' + su.length + ' customer(s) signed up. Customers appear here as soon as they create an account, even before they pick squares.</p>';
     }
+    var fsList = d.freeSquares || [];
+    if (!fsList.length) {
+      $('freeSquareList').innerHTML = '<p class="muted">No Omega bonus free squares yet. Three Omegas on Slots wins one.</p>';
+    } else {
+      var fh = '<table class="list"><tr><th>Customer</th><th>Status</th><th>Board / Square</th><th></th></tr>';
+      fsList.forEach(function (f) {
+        var status = f.status === 'pending'
+          ? (f.banked ? 'BANKED — waiting for a board' : 'WAITING — not picked yet')
+          : f.status === 'redeemed' ? 'REDEEMED' : 'CANCELLED';
+        fh += '<tr><td><b>' + esc(f.displayName) + '</b><br><span class="muted">' + esc(f.email) + '</span></td>' +
+          '<td>' + status + '<br><span class="muted">won ' + new Date(f.createdAt).toLocaleDateString() + '</span></td>' +
+          '<td>' + (f.boardTitle ? esc(f.boardTitle) + (f.square != null ? ' #' + (f.square + 1) : '') : '—') + '</td>' +
+          '<td>' + (f.status !== 'cancelled'
+            ? '<button class="btn-red btn-sm" data-cancel-free="' + f.id + '">Cancel</button>' : '') + '</td></tr>';
+      });
+      $('freeSquareList').innerHTML = fh + '</table>' +
+        '<p class="muted">Cancelling a redeemed free square also releases that square. Free squares never count as owed or collected.</p>';
+      Array.prototype.forEach.call($('freeSquareList').querySelectorAll('[data-cancel-free]'), function (btn) {
+        btn.addEventListener('click', function () {
+          if (!window.confirm('Cancel this free square bonus?')) return;
+          api('/api/admin/free-squares/cancel', { method: 'POST', body: { creditId: Number(btn.getAttribute('data-cancel-free')) } })
+            .then(function () { toast('Free square cancelled.'); loadCollector(); loadBoards(); })
+            .catch(function (e) { toast(e.message); });
+        });
+      });
+    }
     if (!d.customers.length) {
       $('collectorList').innerHTML = '<p class="muted">No customers have picked squares yet.</p>';
       return;
@@ -2987,8 +3333,11 @@ function connectLive() {
   es.onmessage = function (ev) {
     var d;
     try { d = JSON.parse(ev.data); } catch (e) { return; }
-    if (d.type === 'claim') {
-      toast('💸 ' + d.name + ' just purchased a square!');
+    if (d.type === 'free-square') {
+      toast('ΩΩΩ ' + d.name + ' hit the Omega bonus and won a FREE square!');
+      loadBoards();
+    } else if (d.type === 'claim') {
+      toast(d.free ? 'Ω ' + d.name + ' claimed a FREE square!' : '💸 ' + d.name + ' just purchased a square!');
       loadBoards();
     } else if (d.type === 'unclaim') {
       loadBoards();
@@ -3765,9 +4114,34 @@ function slotRenderBets(bets) {
     });
   });
 }
+function slotRenderFreeStatus(fs) {
+  var el = $("slotFreeStatus");
+  if (!fs || !fs.pending) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+  el.classList.remove("hidden");
+  el.innerHTML = fs.banked
+    ? "Ω FREE square banked! No board is open right now — it is ready when the next board opens. Go to Squares to use it."
+    : "Ω You have a FREE square credit waiting! Go to the Squares tab, open a board, tap Use my FREE square, then pick your square.";
+}
+function slotRenderWeekly(w, quiet) {
+  var el = $("slotWeekly");
+  if (!w) { el.textContent = ""; return; }
+  var left = (typeof w.spinsRemaining === "number")
+    ? w.spinsRemaining : Math.max(0, w.spinLimit - w.spinsThisWeek);
+  el.textContent = "Spins left this week: " + left + " of " + w.spinLimit +
+    " (resets Monday)";
+  if (!slotState.spinning) $("btnSpin").disabled = left <= 0;
+  if (left <= 0 && !quiet) {
+    $("slotMsg").textContent = "That is all 6 spins for this week. Come back Monday for 6 more!";
+  }
+}
 function slotRenderPaytable(d) {
   var rows = d.paytable.map(function (r) {
-    return "<tr><td>" + r.label + " " + r.label + " " + r.label + "</td><td>" +
+    var note = r.key === "omega" ? " + FREE SQUARE" : "";
+    return "<tr><td>" + r.label + " " + r.label + " " + r.label + note + "</td><td>" +
       slotCredits(r.triple) + "x bet</td></tr>";
   }).join("");
   rows += d.pairPayouts.map(function (r) {
@@ -3788,7 +4162,9 @@ function loadSlots() {
     slotRenderBets(d.bets);
     slotRenderPaytable(d);
     slotRenderStats(d.stats);
+    slotRenderFreeStatus(d.freeSquare);
     slotSetBalance(d.balance);
+    slotRenderWeekly(d.weekly);
     if (d.canRefill) $("slotMsg").textContent = "You are broke — grab the free refill below!";
   }).catch(function (e) { toast(e.message); });
 }
@@ -3840,7 +4216,17 @@ function slotSpin() {
             slotState.spinning = false;
             $("btnSpin").disabled = false;
             slotSetBalance(d.balance);
-            if (d.win > 0) {
+            slotRenderFreeStatus(d.freeSquareStatus);
+            if (d.omegaBonus && d.freeSquare) {
+              reels.forEach(function (x) { x.classList.add("win"); });
+              $("slotMsg").textContent = d.freeSquare.message +
+                " Plus " + slotCredits(d.win) + " play credits!";
+              slotTone(784, 160, 0.05); slotTone(988, 160, 0.2); slotTone(1319, 260, 0.35);
+              toast(d.freeSquare.awarded
+                ? "ΩΩΩ FREE SQUARE WON!"
+                : "ΩΩΩ Omega bonus — credits paid");
+              loadBoards();
+            } else if (d.win > 0) {
               reels.forEach(function (x) { x.classList.add("win"); });
               $("slotMsg").textContent = d.label + " You won " + slotCredits(d.win) + " play credits!";
               slotTone(784, 160, 0.05); slotTone(988, 160, 0.2); slotTone(1319, 260, 0.35);
@@ -3850,6 +4236,7 @@ function slotSpin() {
             } else {
               $("slotMsg").textContent = "No win that time. Spin again!";
             }
+            slotRenderWeekly(d.weekly, true);
             loadSlotsStatsOnly();
           }
         }, 650 + i * 420);
@@ -3862,10 +4249,15 @@ function slotSpin() {
       $("btnSpin").disabled = false;
       $("slotMsg").textContent = e.message;
       if (e.data && typeof e.data.balance === "number") slotSetBalance(e.data.balance);
+      if (e.data && e.data.weekly) slotRenderWeekly(e.data.weekly);
     });
 }
 function loadSlotsStatsOnly() {
-  api("/api/slots").then(function (d) { slotRenderStats(d.stats); }).catch(function () {});
+  api("/api/slots").then(function (d) {
+    slotRenderStats(d.stats);
+    slotRenderFreeStatus(d.freeSquare);
+    slotRenderWeekly(d.weekly, true);
+  }).catch(function () {});
 }
 $("btnSpin").addEventListener("click", slotSpin);
 $("btnRefill").addEventListener("click", function () {
