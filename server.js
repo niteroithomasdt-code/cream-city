@@ -1554,6 +1554,126 @@ async function handleContests(req, res, url, parts, body, user, admin) {
 }
 
 
+
+/* ---------------- Slots (PLAY MONEY ONLY) ----------------
+ * Fake credits for fun. No real-money wagering, no house payouts,
+ * no connection to the payment collector / Zelle / Jim. Balances are
+ * server-side per signed-up customer; spins are decided on the server. */
+db.exec(`
+CREATE TABLE IF NOT EXISTS slot_accounts (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id),
+  balance INTEGER NOT NULL DEFAULT 1000,
+  total_spins INTEGER NOT NULL DEFAULT 0,
+  total_won INTEGER NOT NULL DEFAULT 0,
+  biggest_win INTEGER NOT NULL DEFAULT 0,
+  refills INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+`);
+const SLOT_START = 1000;
+const SLOT_BETS = [5, 10, 25, 50, 100];
+const SLOT_SYMBOLS = [
+  { key: 'seven',   label: '7',    weight: 1, triple: 500 },
+  { key: 'omega',   label: 'Ω',    weight: 1, triple: 250 },
+  { key: 'diamond', label: '💎',   weight: 2, triple: 100 },
+  { key: 'bar',     label: 'BAR',  weight: 2, triple: 50 },
+  { key: 'bell',    label: '🔔',   weight: 3, triple: 25 },
+  { key: 'clover',  label: '🍀',   weight: 3, triple: 15 },
+  { key: 'lemon',   label: '🍋',   weight: 4, triple: 10 },
+  { key: 'cherry',  label: '🍒',   weight: 4, triple: 8 },
+];
+const SLOT_STRIP = [];
+for (const sym of SLOT_SYMBOLS) for (let i = 0; i < sym.weight; i++) SLOT_STRIP.push(sym.key);
+function slotAccount(userId) {
+  let row = db.prepare('SELECT * FROM slot_accounts WHERE user_id = ?').get(userId);
+  if (!row) {
+    db.prepare('INSERT INTO slot_accounts (user_id, balance, updated_at) VALUES (?, ?, ?)')
+      .run(userId, SLOT_START, Date.now());
+    row = db.prepare('SELECT * FROM slot_accounts WHERE user_id = ?').get(userId);
+  }
+  return row;
+}
+function slotState(row) {
+  return {
+    playMoney: true,
+    balance: row.balance,
+    bets: SLOT_BETS,
+    minBet: SLOT_BETS[0],
+    canRefill: row.balance < SLOT_BETS[0],
+    refillAmount: SLOT_START,
+    stats: {
+      totalSpins: row.total_spins,
+      totalWon: row.total_won,
+      biggestWin: row.biggest_win,
+      refills: row.refills,
+    },
+    paytable: SLOT_SYMBOLS.map(sym => ({ key: sym.key, label: sym.label, triple: sym.triple })),
+    pairPayouts: [
+      { label: 'Any two 7s', multiplier: 10 },
+      { label: 'Any two cherries', multiplier: 3 },
+    ],
+  };
+}
+function slotPayout(reels) {
+  const [a, b, c] = reels;
+  if (a === b && b === c) {
+    const sym = SLOT_SYMBOLS.find(x => x.key === a);
+    return { multiplier: sym.triple, label: 'Three ' + sym.label + ' — JACKPOT LINE!' };
+  }
+  const sevens = reels.filter(r => r === 'seven').length;
+  if (sevens === 2) return { multiplier: 10, label: 'Two 7s!' };
+  const cherries = reels.filter(r => r === 'cherry').length;
+  if (cherries === 2) return { multiplier: 3, label: 'Two cherries!' };
+  return { multiplier: 0, label: '' };
+}
+function handleSlots(req, res, parts, body, user) {
+  if (parts[1] !== 'slots') return false;
+  if (!user) { sendJson(res, 401, { error: 'Sign in to play slots.' }); return true; }
+  const row = slotAccount(user.id);
+  if (parts.length === 2 && req.method === 'GET') {
+    sendJson(res, 200, slotState(row));
+    return true;
+  }
+  if (parts[2] === 'spin' && req.method === 'POST') {
+    const bet = parseInt(body.bet, 10);
+    if (!SLOT_BETS.includes(bet)) {
+      sendJson(res, 400, { error: 'Pick a bet: ' + SLOT_BETS.join(', ') + ' credits.' });
+      return true;
+    }
+    if (row.balance < bet) {
+      sendJson(res, 409, { error: 'Not enough play credits for that bet.', balance: row.balance, canRefill: row.balance < SLOT_BETS[0] });
+      return true;
+    }
+    const reels = [0, 1, 2].map(() => SLOT_STRIP[crypto.randomInt(0, SLOT_STRIP.length)]);
+    const pay = slotPayout(reels);
+    const win = bet * pay.multiplier;
+    const balance = row.balance - bet + win;
+    db.prepare(`UPDATE slot_accounts SET balance = ?, total_spins = total_spins + 1,
+                total_won = total_won + ?, biggest_win = MAX(biggest_win, ?), updated_at = ?
+                WHERE user_id = ?`)
+      .run(balance, win, win, Date.now(), user.id);
+    const labels = reels.map(k => SLOT_SYMBOLS.find(x => x.key === k).label);
+    sendJson(res, 200, {
+      ok: true, playMoney: true, bet, reels, labels,
+      multiplier: pay.multiplier, win, label: pay.label, balance,
+      canRefill: balance < SLOT_BETS[0],
+    });
+    return true;
+  }
+  if (parts[2] === 'refill' && req.method === 'POST') {
+    if (row.balance >= SLOT_BETS[0]) {
+      sendJson(res, 409, { error: 'Free refill unlocks when you are broke (under ' + SLOT_BETS[0] + ' credits).', balance: row.balance });
+      return true;
+    }
+    db.prepare('UPDATE slot_accounts SET balance = ?, refills = refills + 1, updated_at = ? WHERE user_id = ?')
+      .run(SLOT_START, Date.now(), user.id);
+    sendJson(res, 200, { ok: true, playMoney: true, balance: SLOT_START });
+    return true;
+  }
+  sendJson(res, 404, { error: 'Not found.' });
+  return true;
+}
+
 /* Seed two starter boards on first run so the home screen is not empty. */
 (function seed() {
   const n = db.prepare('SELECT COUNT(*) AS n FROM boards').get().n;
@@ -1741,6 +1861,9 @@ async function handleApi(req, res, url) {
     req.on('close', () => sseClients.delete(res));
     return;
   }
+
+  /* ---- Slots (play money only) ---- */
+  if (handleSlots(req, res, parts, body, user)) return;
 
   /* ---- Contests: pick'em / parlay / fantasy ---- */
   if (await handleContests(req, res, url, parts, body, user, admin)) return;
@@ -2106,6 +2229,41 @@ const HTML = `<!DOCTYPE html>
   #toast.show { transform: translateX(-50%) translateY(0); }
   .hidden { display: none !important; }
   .live { color: #7ee2a0; font-weight: 800; font-size: 13px; }
+  /* Slots (play money) */
+  .slot-machine { background: linear-gradient(180deg, #123f27, #0b3d24); border: 3px solid #ffd94d;
+                  border-radius: 18px; padding: 18px 14px; text-align: center; color: #fff; }
+  .slot-title { font-size: clamp(24px, 7vw, 34px); font-weight: 900; color: #ffd94d;
+                letter-spacing: 1px; text-shadow: 0 2px 0 #8a6d00; }
+  .slot-playmoney { display: inline-block; background: #c81010; color: #fff; font-weight: 900;
+                    border-radius: 999px; padding: 4px 14px; font-size: 13px; margin-top: 6px;
+                    letter-spacing: 1px; }
+  .slot-reels { display: flex; gap: 10px; justify-content: center; margin: 16px 0 6px; }
+  .slot-reel { flex: 1; max-width: 150px; height: 118px; background: #fffdf2; border-radius: 14px;
+               border: 3px solid #b89b2e; display: flex; align-items: center; justify-content: center;
+               font-size: clamp(40px, 12vw, 62px); font-weight: 900; color: #14261b;
+               box-shadow: inset 0 -14px 22px rgba(0,0,0,.14), inset 0 14px 22px rgba(0,0,0,.10);
+               overflow: hidden; }
+  .slot-reel.spinning { filter: blur(1.5px); }
+  .slot-reel.win { border-color: #c81010; background: #ffe9a8;
+                   animation: slotwin .45s ease-in-out 4 alternate; }
+  @keyframes slotwin { from { transform: scale(1); } to { transform: scale(1.05); } }
+  .slot-msg { min-height: 30px; font-size: 19px; font-weight: 900; color: #ffe98a; margin: 8px 0 2px; }
+  .slot-balance { font-size: 17px; font-weight: 800; color: #eafff1; }
+  .slot-balance b { color: #ffd94d; font-size: 21px; }
+  .slot-bets { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin: 14px 0 4px; }
+  .slot-bet { background: #e6efe8; color: #14532d; padding: 10px 16px; font-size: 16px; border-radius: 999px; }
+  .slot-bet.sel { background: #ffd94d; color: #3d2f00; outline: 3px solid #fff; }
+  .slot-spin { background: linear-gradient(180deg, #ffe98a, #ffd94d); color: #3d2f00; width: 100%;
+               font-size: 24px; padding: 16px; border-radius: 14px; margin-top: 12px; letter-spacing: 2px;
+               box-shadow: 0 5px 0 #8a6d00; }
+  .slot-spin:active { transform: translateY(3px); box-shadow: 0 2px 0 #8a6d00; }
+  .slot-spin:disabled { opacity: .55; }
+  .slot-refill { background: #14703c; color: #fff; width: 100%; font-size: 18px; padding: 14px;
+                 border-radius: 14px; margin-top: 12px; }
+  .slot-pay { width: 100%; border-collapse: collapse; font-size: 15px; margin-top: 8px; }
+  .slot-pay td { border-bottom: 1px solid #e0eae2; padding: 7px 6px; }
+  .slot-pay td:last-child { text-align: right; font-weight: 900; color: #0e5c2e; }
+
   @media (max-width: 640px) {
     td.sq { width: 40px; height: 44px; font-size: 10px; }
     table.board th { width: 40px; font-size: 14px; }
@@ -2226,6 +2384,7 @@ const HTML = `<!DOCTYPE html>
       <button class="btn-ghost btn-sm" data-tab="pickem">Pick'em</button>
       <button class="btn-ghost btn-sm" data-tab="parlay">Parlay</button>
       <button class="btn-ghost btn-sm" data-tab="fantasy">Fantasy</button>
+      <button class="btn-ghost btn-sm" data-tab="slots">🎰 Slots</button>
     </div>
   </div>
 
@@ -2251,6 +2410,29 @@ const HTML = `<!DOCTYPE html>
     <p class="muted">Fresh league, snake draft right here in Cream City. Starters: QB, RB, RB, WR, WR, TE, FLEX, K, D/ST plus bench. Weekly points are entered by the house; standings and matchups update automatically.</p>
     <div id="fantasyList"></div>
     <div id="fantasyDetail"></div>
+  </div>
+
+  <!-- Slots (play money only) -->
+  <div class="card hidden" id="slotsCard">
+    <div class="slot-machine">
+      <div class="slot-title">🎰 CREAM CITY SLOTS</div>
+      <div><span class="slot-playmoney">PLAY MONEY ONLY</span></div>
+      <p style="margin-top:8px; font-size:14px; color:#eafff1">Credits are fake and have no cash value. No real-money wagering, no payouts — just for fun.</p>
+      <div class="slot-reels">
+        <div class="slot-reel" id="reel0">7</div>
+        <div class="slot-reel" id="reel1">Ω</div>
+        <div class="slot-reel" id="reel2">💎</div>
+      </div>
+      <div class="slot-msg" id="slotMsg">Pick your bet and hit SPIN!</div>
+      <div class="slot-balance">Balance: <b id="slotBalance">—</b> play credits</div>
+      <div class="slot-bets" id="slotBets"></div>
+      <button class="slot-spin" id="btnSpin">SPIN</button>
+      <button class="slot-refill hidden" id="btnRefill">Broke? Tap for 1,000 free play credits</button>
+      <p style="margin-top:10px; font-size:13px; color:#cfe8d8" id="slotStats"></p>
+    </div>
+    <h3>Paytable (times your bet)</h3>
+    <table class="slot-pay" id="slotPaytable"></table>
+    <p class="muted" style="margin-top:8px">New players start with 1,000 free play credits. Run out and the free refill button appears. Your balance is saved to your account.</p>
   </div>
 
   <!-- House / admin -->
@@ -2431,6 +2613,7 @@ function renderWho() {
     $('pickemCard').classList.add('hidden');
     $('parlayCard').classList.add('hidden');
     $('fantasyCard').classList.add('hidden');
+    $('slotsCard').classList.add('hidden');
     $('boardCard').classList.add('hidden');
     $('myCard').classList.add('hidden');
     $('payCard').classList.add('hidden');
@@ -3053,9 +3236,11 @@ function showTab(tab) {
   $('pickemCard').classList.toggle('hidden', tab !== 'pickem');
   $('parlayCard').classList.toggle('hidden', tab !== 'parlay');
   $('fantasyCard').classList.toggle('hidden', tab !== 'fantasy');
+  $('slotsCard').classList.toggle('hidden', tab !== 'slots');
   if (tab === 'pickem') loadContests('pickem');
   if (tab === 'parlay') loadContests('parlay');
   if (tab === 'fantasy') loadFantasy();
+  if (tab === 'slots') loadSlots();
 }
 Array.prototype.forEach.call(document.querySelectorAll('#tabRow [data-tab]'), function (b) {
   b.addEventListener('click', function () { showTab(b.getAttribute('data-tab')); });
@@ -3554,6 +3739,145 @@ $('btnCreateFantasy').addEventListener('click', function () {
   }).catch(function (e) { toast(e.message); });
 });
 
+
+
+/* ================= Slots (play money only) ================= */
+var slotState = { balance: null, bet: 10, spinning: false, loaded: false };
+var SLOT_FACES = ["7", "Ω", "💎", "BAR", "🔔", "🍀", "🍋", "🍒"];
+
+function slotCredits(n) { return Number(n).toLocaleString("en-US"); }
+function slotSetBalance(n) {
+  slotState.balance = n;
+  $("slotBalance").textContent = slotCredits(n);
+  $("btnRefill").classList.toggle("hidden", !(n < 5));
+}
+function slotRenderBets(bets) {
+  var el = $("slotBets");
+  el.innerHTML = bets.map(function (b) {
+    return "<button class='slot-bet" + (b === slotState.bet ? " sel" : "") +
+      "' data-bet='" + b + "'>" + b + "</button>";
+  }).join("");
+  Array.prototype.forEach.call(el.querySelectorAll("[data-bet]"), function (btn) {
+    btn.addEventListener("click", function () {
+      if (slotState.spinning) return;
+      slotState.bet = Number(btn.getAttribute("data-bet"));
+      slotRenderBets(bets);
+    });
+  });
+}
+function slotRenderPaytable(d) {
+  var rows = d.paytable.map(function (r) {
+    return "<tr><td>" + r.label + " " + r.label + " " + r.label + "</td><td>" +
+      slotCredits(r.triple) + "x bet</td></tr>";
+  }).join("");
+  rows += d.pairPayouts.map(function (r) {
+    return "<tr><td>" + r.label + "</td><td>" + r.multiplier + "x bet</td></tr>";
+  }).join("");
+  $("slotPaytable").innerHTML = rows;
+}
+function slotRenderStats(st) {
+  if (!st) return;
+  $("slotStats").textContent = "Spins: " + slotCredits(st.totalSpins) +
+    " • Biggest win: " + slotCredits(st.biggestWin) + " credits" +
+    " • Total won: " + slotCredits(st.totalWon) + " credits";
+}
+function loadSlots() {
+  api("/api/slots").then(function (d) {
+    slotState.loaded = true;
+    if (d.bets.indexOf(slotState.bet) === -1) slotState.bet = d.bets[0];
+    slotRenderBets(d.bets);
+    slotRenderPaytable(d);
+    slotRenderStats(d.stats);
+    slotSetBalance(d.balance);
+    if (d.canRefill) $("slotMsg").textContent = "You are broke — grab the free refill below!";
+  }).catch(function (e) { toast(e.message); });
+}
+function slotTone(freq, ms, delay) {
+  try {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!slotState.audio) slotState.audio = new AC();
+    var ctx = slotState.audio;
+    if (ctx.state === "suspended") ctx.resume();
+    var osc = ctx.createOscillator();
+    var gain = ctx.createGain();
+    osc.type = "triangle";
+    osc.frequency.value = freq;
+    gain.gain.value = 0.08;
+    osc.connect(gain); gain.connect(ctx.destination);
+    var t = ctx.currentTime + (delay || 0);
+    osc.start(t); osc.stop(t + ms / 1000);
+  } catch (e) { /* sound is optional */ }
+}
+function slotSpin() {
+  if (slotState.spinning) return;
+  if (slotState.balance !== null && slotState.balance < slotState.bet) {
+    $("slotMsg").textContent = slotState.balance < 5
+      ? "You are broke — grab the free refill below!"
+      : "Not enough credits for that bet. Pick a smaller bet.";
+    return;
+  }
+  slotState.spinning = true;
+  $("btnSpin").disabled = true;
+  $("slotMsg").textContent = "Spinning...";
+  var reels = [$("reel0"), $("reel1"), $("reel2")];
+  reels.forEach(function (r) { r.classList.remove("win"); r.classList.add("spinning"); });
+  var timers = reels.map(function (r) {
+    return setInterval(function () {
+      r.textContent = SLOT_FACES[Math.floor(Math.random() * SLOT_FACES.length)];
+    }, 70);
+  });
+  slotTone(440, 90, 0);
+  api("/api/slots/spin", { method: "POST", body: { bet: slotState.bet } })
+    .then(function (d) {
+      reels.forEach(function (r, i) {
+        setTimeout(function () {
+          clearInterval(timers[i]);
+          r.classList.remove("spinning");
+          r.textContent = d.labels[i];
+          slotTone(520 + i * 140, 110, 0);
+          if (i === 2) {
+            slotState.spinning = false;
+            $("btnSpin").disabled = false;
+            slotSetBalance(d.balance);
+            if (d.win > 0) {
+              reels.forEach(function (x) { x.classList.add("win"); });
+              $("slotMsg").textContent = d.label + " You won " + slotCredits(d.win) + " play credits!";
+              slotTone(784, 160, 0.05); slotTone(988, 160, 0.2); slotTone(1319, 260, 0.35);
+              toast("🎰 " + d.label + " +" + slotCredits(d.win) + " play credits");
+            } else if (d.canRefill) {
+              $("slotMsg").textContent = "Broke! Grab the free refill below.";
+            } else {
+              $("slotMsg").textContent = "No win that time. Spin again!";
+            }
+            loadSlotsStatsOnly();
+          }
+        }, 650 + i * 420);
+      });
+    })
+    .catch(function (e) {
+      timers.forEach(function (t) { clearInterval(t); });
+      reels.forEach(function (r) { r.classList.remove("spinning"); });
+      slotState.spinning = false;
+      $("btnSpin").disabled = false;
+      $("slotMsg").textContent = e.message;
+      if (e.data && typeof e.data.balance === "number") slotSetBalance(e.data.balance);
+    });
+}
+function loadSlotsStatsOnly() {
+  api("/api/slots").then(function (d) { slotRenderStats(d.stats); }).catch(function () {});
+}
+$("btnSpin").addEventListener("click", slotSpin);
+$("btnRefill").addEventListener("click", function () {
+  api("/api/slots/refill", { method: "POST", body: {} })
+    .then(function (d) {
+      slotSetBalance(d.balance);
+      $("slotMsg").textContent = "Fresh 1,000 play credits. Good luck!";
+      toast("🎰 1,000 free play credits added");
+      loadSlotsStatsOnly();
+    })
+    .catch(function (e) { toast(e.message); });
+});
 
 loadMe();
 </script>
