@@ -86,6 +86,12 @@ CREATE TABLE IF NOT EXISTS settings (
   const cols = db.prepare('PRAGMA table_info(boards)').all().map(c => c.name);
   if (!cols.includes('game_time')) db.exec('ALTER TABLE boards ADD COLUMN game_time TEXT');
   if (!cols.includes('game_label')) db.exec('ALTER TABLE boards ADD COLUMN game_label TEXT');
+  /* When the board numbers were pulled; drives the Slots spin lock.
+   * Boards drawn before this column existed keep NULL and do not lock
+   * spins (draw time unknown). */
+  if (!cols.includes('numbers_drawn_at')) {
+    db.exec('ALTER TABLE boards ADD COLUMN numbers_drawn_at INTEGER');
+  }
   const claimCols = db.prepare('PRAGMA table_info(claims)').all().map(c => c.name);
   if (!claimCols.includes('is_free')) {
     db.exec('ALTER TABLE claims ADD COLUMN is_free INTEGER NOT NULL DEFAULT 0');
@@ -1652,6 +1658,60 @@ function slotWeeklyRecordSpin(userId, omegaHit, freeSquareWon) {
        updated_at = excluded.updated_at`
   ).run(userId, slotWeekKey(), omegaHit ? 1 : 0, freeSquareWon ? 1 : 0, Date.now());
 }
+/* Saturday-night spin lock (Jango confirmed Dec 15, 2026): once the
+ * board numbers are pulled for the week (Saturday night, NFL), no
+ * more slot spins that week — nobody spins for a free square after
+ * the numbers are out. Spins reopen Monday with the new week
+ * (Monday-start, America/Chicago, same week logic as slot_weekly).
+ *
+ * Rule: spins lock when any board has numbers_drawn_at in the
+ * current week. The house can override for the current week only
+ * (House View unlock/relock, e.g. numbers pulled by mistake or on a
+ * test board); the override is stored in settings with its week key
+ * and stops applying when the week rolls over. Drawing numbers
+ * again clears the override, so a fresh draw always locks. */
+function slotSpinLock() {
+  const weekKey = slotWeekKey();
+  let override = null;
+  try {
+    const raw = getSetting('slot_spin_lock_override');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.weekKey === weekKey) override = parsed;
+    }
+  } catch (e) { override = null; }
+  const drawn = db.prepare(
+    'SELECT id, title, numbers_drawn_at FROM boards ' +
+    'WHERE numbers_drawn_at IS NOT NULL ORDER BY numbers_drawn_at DESC'
+  ).all().find(b => slotWeekKey(new Date(b.numbers_drawn_at)) === weekKey) || null;
+  const autoLocked = !!drawn;
+  const locked = override ? !!override.locked : autoLocked;
+  return {
+    locked,
+    weekKey,
+    autoLocked,
+    override: override
+      ? { locked: !!override.locked, at: override.at || null }
+      : null,
+    source: override ? 'house' : (autoLocked ? 'draw' : null),
+    boardId: drawn ? drawn.id : null,
+    boardTitle: drawn ? drawn.title : null,
+    drawnAt: drawn ? drawn.numbers_drawn_at : null,
+    message: locked
+      ? 'Spins are locked — numbers are pulled for this week. Spins reopen Monday.'
+      : '',
+  };
+}
+function setSlotSpinLockOverride(locked) {
+  if (locked == null) {
+    db.prepare("DELETE FROM settings WHERE key = 'slot_spin_lock_override'").run();
+  } else {
+    setSetting('slot_spin_lock_override', JSON.stringify({
+      weekKey: slotWeekKey(), locked: !!locked, at: Date.now(),
+    }));
+  }
+  return slotSpinLock();
+}
 function pendingFreeCredit(userId) {
   return db.prepare(
     "SELECT * FROM free_square_credits WHERE user_id = ? AND status = 'pending' ORDER BY id LIMIT 1"
@@ -1763,6 +1823,7 @@ function slotState(row, userId) {
     ],
     freeSquare: userId ? freeSquareStatus(userId) : null,
     weekly: userId ? slotWeekly(userId) : null,
+    spinLock: slotSpinLock(),
   };
 }
 function slotPayout(reels) {
@@ -1792,6 +1853,14 @@ function handleSlots(req, res, parts, body, user) {
       return true;
     }
     const weeklyBefore = slotWeekly(user.id);
+    const spinLock = slotSpinLock();
+    if (spinLock.locked) {
+      sendJson(res, 409, {
+        error: spinLock.message,
+        balance: row.balance, weekly: weeklyBefore, spinLock,
+      });
+      return true;
+    }
     if (weeklyBefore.spinsThisWeek >= SLOT_WEEKLY_SPIN_LIMIT) {
       sendJson(res, 409, {
         error: 'That is all 6 spins for this week (' + weeklyBefore.spinsThisWeek +
@@ -1827,6 +1896,7 @@ function handleSlots(req, res, parts, body, user) {
       freeSquare,
       freeSquareStatus: freeSquareStatus(user.id),
       weekly: slotWeekly(user.id),
+      spinLock: slotSpinLock(),
     });
     return true;
   }
@@ -2197,13 +2267,17 @@ async function handleApi(req, res, url) {
           });
         }
         if (board.type === 'main') {
-          db.prepare('UPDATE boards SET numbers_top = ?, numbers_side = ? WHERE id = ?')
-            .run(JSON.stringify(shuffleDigits()), JSON.stringify(shuffleDigits()), boardId);
+          db.prepare('UPDATE boards SET numbers_top = ?, numbers_side = ?, numbers_drawn_at = ? WHERE id = ?')
+            .run(JSON.stringify(shuffleDigits()), JSON.stringify(shuffleDigits()), Date.now(), boardId);
         } else {
-          db.prepare('UPDATE boards SET numbers = ? WHERE id = ?')
-            .run(JSON.stringify(shuffleDigits()), boardId);
+          db.prepare('UPDATE boards SET numbers = ?, numbers_drawn_at = ? WHERE id = ?')
+            .run(JSON.stringify(shuffleDigits()), Date.now(), boardId);
         }
+        /* Numbers pulled = slot spins lock for the rest of the week.
+         * A fresh draw clears any house unlock override. */
+        setSlotSpinLockOverride(null);
         broadcast({ type: 'draw', boardId });
+        broadcast({ type: 'spin-lock', spinLock: slotSpinLock() });
         const fresh = db.prepare('SELECT * FROM boards WHERE id = ?').get(boardId);
         return sendJson(res, 200, { ok: true, board: boardDetail(fresh, { user, admin }) });
       }
@@ -2259,6 +2333,17 @@ async function handleApi(req, res, url) {
         broadcast({ type: 'payment', boardId, square });
         return sendJson(res, 200, { ok: true });
       }
+    }
+
+    if (parts[2] === 'slots' && parts[3] === 'spin-lock' && method === 'POST') {
+      /* House override for the Saturday-night spin lock, current
+       * week only: { locked: true|false } forces the state,
+       * { locked: null } (or auto: true) returns to automatic
+       * (locked iff numbers were pulled this week). */
+      const locked = (body.auto || body.locked == null) ? null : !!body.locked;
+      const spinLock = setSlotSpinLockOverride(locked);
+      broadcast({ type: 'spin-lock', spinLock });
+      return sendJson(res, 200, { ok: true, spinLock });
     }
 
     if (parts[2] === 'free-squares' && parts[3] === 'cancel' && method === 'POST') {
@@ -2366,6 +2451,7 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, {
         customers: Object.values(customers), boards, collected, outstanding, signedUp,
         freeSquares,
+        spinLock: slotSpinLock(),
         contests: contestRows, fantasy: fantasyRows,
         paymentMethods: paymentMethods(),
         paymentSettings: [1, 2].map(n => ({
@@ -2689,6 +2775,7 @@ const HTML = `<!DOCTYPE html>
       <div class="slot-msg" id="slotMsg">Pick your bet and hit SPIN!</div>
       <div class="slot-balance">Balance: <b id="slotBalance">—</b> play credits</div>
       <div style="margin-top:4px; font-size:15px; font-weight:800; color:#ffe98a" id="slotWeekly"></div>
+      <div class="free-banner hidden" id="slotLock" style="text-align:left"></div>
       <div class="slot-bets" id="slotBets"></div>
       <button class="slot-spin" id="btnSpin">SPIN</button>
       <button class="slot-refill hidden" id="btnRefill">Broke? Tap for 1,000 free play credits</button>
@@ -2696,7 +2783,7 @@ const HTML = `<!DOCTYPE html>
     </div>
     <h3>Paytable (times your bet)</h3>
     <table class="slot-pay" id="slotPaytable"></table>
-    <p class="muted" style="margin-top:8px">New players start with 1,000 free play credits. Run out and the free refill button appears. Your balance is saved to your account. Three Omegas (ΩΩΩ) also wins one FREE square on the open board — one per person per board and once a week; if no board is open it banks for the next board. Each player gets 6 spins a week, resetting Monday. Three 7s pays credits only.</p>
+    <p class="muted" style="margin-top:8px">New players start with 1,000 free play credits. Run out and the free refill button appears. Your balance is saved to your account. Three Omegas (ΩΩΩ) also wins one FREE square on the open board — one per person per board and once a week; if no board is open it banks for the next board. Each player gets 6 spins a week, resetting Monday. Spins lock once the board numbers are pulled Saturday night — no spinning for a free square after the numbers are out — and reopen Monday. Three 7s pays credits only.</p>
   </div>
 
   <!-- House / admin -->
@@ -2795,6 +2882,9 @@ const HTML = `<!DOCTYPE html>
         <div><label>Send to</label><input id="payDest2" placeholder="payment link, $Cashtag, email…"></div>
       </div>
       <button class="btn-gold" id="btnSavePaySettings">Save Payment Instructions</button>
+
+      <h3 style="margin-top:22px">Slots spin lock</h3>
+      <div id="spinLockHouse"></div>
 
       <h3 style="margin-top:22px">Free squares (Omega bonus)</h3>
       <div id="freeSquareList"></div>
@@ -3244,6 +3334,16 @@ function loadMyPicks() {
   }).catch(function (e) { toast(e.message); });
 }
 
+function setSpinLock(locked) {
+  api("/api/admin/slots/spin-lock", { method: "POST", body: { locked: locked } })
+    .then(function (d) {
+      toast(d.spinLock.locked ? "🔒 Slot spins locked for this week." : "🔓 Slot spins open.");
+      loadCollector();
+      if (slotState.loaded) loadSlotsStatsOnly();
+    })
+    .catch(function (e) { toast(e.message); });
+}
+
 function loadCollector() {
   if (!state.admin) return;
   api('/api/admin/collector').then(function (d) {
@@ -3284,6 +3384,33 @@ function loadCollector() {
       $('signedUpList').innerHTML = sh + '</table>' +
         '<p class="muted">' + su.length + ' customer(s) signed up. Customers appear here as soon as they create an account, even before they pick squares.</p>';
     }
+    var lock = d.spinLock || {};
+    var lockNote = lock.locked
+      ? "🔒 LOCKED — no slot spins for the rest of this week. Spins reopen Monday."
+      : "🔓 Open — players can spin (6 each this week). Spins lock automatically when you pull the board numbers.";
+    if (lock.boardTitle && lock.drawnAt) {
+      lockNote += " Numbers pulled on " + lock.boardTitle + " (" +
+        new Date(lock.drawnAt).toLocaleString() + ").";
+    }
+    if (lock.override) {
+      lockNote += " House override is ON for this week (" +
+        (lock.override.locked ? "forced locked" : "forced open") + ").";
+    }
+    $("spinLockHouse").innerHTML = "<p>" + esc(lockNote) + "</p>" +
+      "<p class=muted>Unlock if numbers were pulled by mistake or on a test board. " +
+      "The override lasts this week only; pulling numbers again re-locks spins.</p>" +
+      (lock.locked
+        ? "<button class='btn-gold btn-sm' id='btnSpinUnlock'>Unlock spins for this week</button> "
+        : "<button class='btn-red btn-sm' id='btnSpinLockNow'>Lock spins now</button> ") +
+      (lock.override
+        ? "<button class='btn-ghost btn-sm' id='btnSpinLockAuto'>Back to automatic</button>"
+        : "");
+    var unlockBtn = $("btnSpinUnlock");
+    if (unlockBtn) unlockBtn.addEventListener("click", function () { setSpinLock(false); });
+    var lockBtn = $("btnSpinLockNow");
+    if (lockBtn) lockBtn.addEventListener("click", function () { setSpinLock(true); });
+    var autoBtn = $("btnSpinLockAuto");
+    if (autoBtn) autoBtn.addEventListener("click", function () { setSpinLock(null); });
     var fsList = d.freeSquares || [];
     if (!fsList.length) {
       $('freeSquareList').innerHTML = '<p class="muted">No Omega bonus free squares yet. Three Omegas on Slots wins one.</p>';
@@ -3342,8 +3469,13 @@ function connectLive() {
     } else if (d.type === 'unclaim') {
       loadBoards();
     } else if (d.type === 'draw') {
-      toast('🎲 Numbers drawn! Check your squares.');
+      toast('🎲 Numbers drawn! Check your squares. Slot spins are now locked for the week.');
       loadBoards();
+      if (slotState.loaded) loadSlotsStatsOnly();
+      if (state.admin) loadCollector();
+    } else if (d.type === 'spin-lock') {
+      if (slotState.loaded) loadSlotsStatsOnly();
+      if (state.admin) loadCollector();
     } else if (d.type === 'score') {
       var w = d.winner;
       if (w && w.forward) {
@@ -4091,7 +4223,7 @@ $('btnCreateFantasy').addEventListener('click', function () {
 
 
 /* ================= Slots (play money only) ================= */
-var slotState = { balance: null, bet: 10, spinning: false, loaded: false };
+var slotState = { balance: null, bet: 10, spinning: false, loaded: false, locked: false, spinsLeft: null };
 var SLOT_FACES = ["7", "Ω", "💎", "BAR", "🔔", "🍀", "🍋", "🍒"];
 
 function slotCredits(n) { return Number(n).toLocaleString("en-US"); }
@@ -4126,15 +4258,37 @@ function slotRenderFreeStatus(fs) {
     ? "Ω FREE square banked! No board is open right now — it is ready when the next board opens. Go to Squares to use it."
     : "Ω You have a FREE square credit waiting! Go to the Squares tab, open a board, tap Use my FREE square, then pick your square.";
 }
+function slotUpdateSpinButton() {
+  if (slotState.spinning) { $("btnSpin").disabled = true; return; }
+  $("btnSpin").disabled = slotState.locked ||
+    (slotState.spinsLeft !== null && slotState.spinsLeft <= 0);
+}
+function slotRenderLock(lock) {
+  var el = $("slotLock");
+  slotState.locked = !!(lock && lock.locked);
+  if (!slotState.locked) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+  } else {
+    el.classList.remove("hidden");
+    el.innerHTML = "🔒 Spins are locked — numbers are pulled for this week. " +
+      "No more spins until Monday, when 6 fresh spins open up.";
+    if (!slotState.spinning) {
+      $("slotMsg").textContent = "Spins locked — numbers are pulled. See you Monday!";
+    }
+  }
+  slotUpdateSpinButton();
+}
 function slotRenderWeekly(w, quiet) {
   var el = $("slotWeekly");
   if (!w) { el.textContent = ""; return; }
   var left = (typeof w.spinsRemaining === "number")
     ? w.spinsRemaining : Math.max(0, w.spinLimit - w.spinsThisWeek);
+  slotState.spinsLeft = left;
   el.textContent = "Spins left this week: " + left + " of " + w.spinLimit +
     " (resets Monday)";
-  if (!slotState.spinning) $("btnSpin").disabled = left <= 0;
-  if (left <= 0 && !quiet) {
+  slotUpdateSpinButton();
+  if (left <= 0 && !quiet && !slotState.locked) {
     $("slotMsg").textContent = "That is all 6 spins for this week. Come back Monday for 6 more!";
   }
 }
@@ -4165,7 +4319,8 @@ function loadSlots() {
     slotRenderFreeStatus(d.freeSquare);
     slotSetBalance(d.balance);
     slotRenderWeekly(d.weekly);
-    if (d.canRefill) $("slotMsg").textContent = "You are broke — grab the free refill below!";
+    slotRenderLock(d.spinLock);
+    if (d.canRefill && !slotState.locked) $("slotMsg").textContent = "You are broke — grab the free refill below!";
   }).catch(function (e) { toast(e.message); });
 }
 function slotTone(freq, ms, delay) {
@@ -4187,6 +4342,10 @@ function slotTone(freq, ms, delay) {
 }
 function slotSpin() {
   if (slotState.spinning) return;
+  if (slotState.locked) {
+    $("slotMsg").textContent = "Spins are locked — numbers are pulled for this week. Spins reopen Monday.";
+    return;
+  }
   if (slotState.balance !== null && slotState.balance < slotState.bet) {
     $("slotMsg").textContent = slotState.balance < 5
       ? "You are broke — grab the free refill below!"
@@ -4237,6 +4396,7 @@ function slotSpin() {
               $("slotMsg").textContent = "No win that time. Spin again!";
             }
             slotRenderWeekly(d.weekly, true);
+            slotRenderLock(d.spinLock);
             loadSlotsStatsOnly();
           }
         }, 650 + i * 420);
@@ -4250,6 +4410,8 @@ function slotSpin() {
       $("slotMsg").textContent = e.message;
       if (e.data && typeof e.data.balance === "number") slotSetBalance(e.data.balance);
       if (e.data && e.data.weekly) slotRenderWeekly(e.data.weekly);
+      if (e.data && e.data.spinLock) slotRenderLock(e.data.spinLock);
+      slotUpdateSpinButton();
     });
 }
 function loadSlotsStatsOnly() {
@@ -4257,6 +4419,7 @@ function loadSlotsStatsOnly() {
     slotRenderStats(d.stats);
     slotRenderFreeStatus(d.freeSquare);
     slotRenderWeekly(d.weekly, true);
+    slotRenderLock(d.spinLock);
   }).catch(function () {});
 }
 $("btnSpin").addEventListener("click", slotSpin);
