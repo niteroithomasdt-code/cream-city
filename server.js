@@ -12,6 +12,15 @@
  *                       the House view sets it and it is stored hashed)
  *       SESSION_SECRET (optional; sessions are random tokens stored hashed
  *                       in the DB, secret is used to sign admin cookies)
+ *       RESEND_API_KEY (optional; enables house email alerts for player
+ *                       signups and Omega-Omega-Omega slot hits via the
+ *                       Resend API. Unset = alerts stay in House View only)
+ *       HOUSE_ALERT_EMAIL (optional; alert recipient,
+ *                       default niteroithomasdt@gmail.com)
+ *       HOUSE_ALERT_FROM (optional; alert sender. Default uses Resend's
+ *                       onboarding sender, which only delivers to the
+ *                       Resend account owner's own email; a verified
+ *                       domain sender is better once one is set up)
  */
 const http = require('node:http');
 const crypto = require('node:crypto');
@@ -22,6 +31,13 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'cream-city.db');
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const SESSION_DAYS = 30;
+/* House email alerts (Jango, Dec 16, 2026): email the house on every
+ * player signup and Omega-Omega-Omega slot hit, on top of the House
+ * View feed. Sent through the Resend API with Node's built-in fetch --
+ * still zero npm dependencies. No key = log and skip, never block. */
+const RESEND_API_KEY = process.env.RESEND_API_KEY || '';
+const HOUSE_ALERT_EMAIL = process.env.HOUSE_ALERT_EMAIL || 'niteroithomasdt@gmail.com';
+const HOUSE_ALERT_FROM = process.env.HOUSE_ALERT_FROM || 'Cream City <onboarding@resend.dev>';
 
 /* ---------------- Database ---------------- */
 const db = new DatabaseSync(DB_PATH);
@@ -78,6 +94,15 @@ CREATE TABLE IF NOT EXISTS scores (
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS house_notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL CHECK (kind IN ('signup','omega_hit')),
+  user_id INTEGER REFERENCES users(id),
+  display_name TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  seen_at INTEGER
 );
 `);
 
@@ -221,6 +246,107 @@ function broadcast(event) {
   for (const res of sseClients) {
     try { res.write(payload); } catch (e) { sseClients.delete(res); }
   }
+}
+
+/* House notifications (Jango, Dec 15, 2026): tell the house which
+ * slots hit (Omega-Omega-Omega) and when a player signs up. Stored
+ * so House View shows a feed + unseen badge even if he was not
+ * watching; broadcast live so an open House View pops it up at once;
+ * and emailed to the house (Dec 16) when RESEND_API_KEY is set.
+ * Display name + detail only -- never the player's email. */
+function emailAlertStatus() {
+  return { configured: !!RESEND_API_KEY, recipient: HOUSE_ALERT_EMAIL };
+}
+function chicagoTime(ts) {
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Chicago', weekday: 'short', month: 'short',
+      day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit',
+      timeZoneName: 'short',
+    }).format(new Date(ts));
+  } catch (e) {
+    return new Date(ts).toISOString();
+  }
+}
+/* Fire-and-forget: signup/spin must never wait on or fail because of
+ * email. No key, a Resend error, or a network failure just logs. */
+function sendHouseAlertEmail(note) {
+  if (!RESEND_API_KEY) {
+    console.log('[house-email] Email alerts not configured ' +
+      '(RESEND_API_KEY unset); skipped ' + note.kind + ' alert for ' +
+      note.displayName + '.');
+    return;
+  }
+  const isOmega = note.kind === 'omega_hit';
+  const subject = isOmega
+    ? 'Cream City: ΩΩΩ hit — ' + note.displayName
+    : 'Cream City: new player signup — ' + note.displayName;
+  const text = [
+    isOmega ? 'ΩΩΩ slot hit on Cream City' : 'New player signup on Cream City',
+    '',
+    'Who: ' + note.displayName,
+    'When: ' + chicagoTime(note.createdAt) + ' (America/Chicago)',
+    'What: ' + (note.detail || (isOmega ? 'Hit Omega-Omega-Omega' : 'New player signed up')),
+    '',
+    'Open House View: https://cream-city-production.up.railway.app',
+  ].join('\n');
+  (async () => {
+    try {
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + RESEND_API_KEY,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: HOUSE_ALERT_FROM,
+          to: [HOUSE_ALERT_EMAIL],
+          subject,
+          text,
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        console.error('[house-email] Resend rejected ' + note.kind +
+          ' alert: HTTP ' + res.status + ' ' + body.slice(0, 300));
+      } else {
+        console.log('[house-email] Sent ' + note.kind + ' alert to ' +
+          HOUSE_ALERT_EMAIL + '.');
+      }
+    } catch (e) {
+      console.error('[house-email] Failed to send ' + note.kind +
+        ' alert: ' + (e && e.message ? e.message : e));
+    }
+  })();
+}
+function recordHouseNotification(kind, userId, displayName, detail) {
+  const now = Date.now();
+  const info = db.prepare(
+    'INSERT INTO house_notifications (kind, user_id, display_name, detail, created_at) VALUES (?, ?, ?, ?, ?)'
+  ).run(kind, userId || null, displayName, detail || '', now);
+  const note = {
+    id: Number(info.lastInsertRowid), kind, displayName,
+    detail: detail || '', createdAt: now, seen: false,
+  };
+  broadcast({ type: 'house-notification', notification: note });
+  sendHouseAlertEmail(note);
+  return note;
+}
+function houseNotifications(limit) {
+  const rows = db.prepare(
+    'SELECT * FROM house_notifications ORDER BY id DESC LIMIT ?'
+  ).all(limit || 50);
+  const unseen = db.prepare(
+    'SELECT COUNT(*) AS n FROM house_notifications WHERE seen_at IS NULL'
+  ).get().n;
+  return {
+    unseen,
+    items: rows.map(r => ({
+      id: r.id, kind: r.kind, displayName: r.display_name,
+      detail: r.detail, createdAt: r.created_at, seen: !!r.seen_at,
+    })),
+  };
 }
 setInterval(() => {
   for (const res of sseClients) {
@@ -1888,6 +2014,16 @@ function handleSlots(req, res, parts, body, user) {
     if (freeSquare && freeSquare.awarded) {
       broadcast({ type: 'free-square', name: user.display_name, banked: freeSquare.banked });
     }
+    if (omegaBonus) {
+      const openBoard = newestOpenBoard();
+      const detail = freeSquare && freeSquare.awarded
+        ? (freeSquare.banked
+          ? 'Hit Omega-Omega-Omega — free square banked (no board open)'
+          : 'Hit Omega-Omega-Omega — won a free square' +
+            (openBoard ? ' on ' + openBoard.title : ''))
+        : 'Hit Omega-Omega-Omega — credits only (free square already won this week or waiting)';
+      recordHouseNotification('omega_hit', user.id, user.display_name, detail);
+    }
     sendJson(res, 200, {
       ok: true, playMoney: true, bet, reels, labels,
       multiplier: pay.multiplier, win, label: pay.label, balance,
@@ -1955,6 +2091,8 @@ async function handleApi(req, res, url) {
       'INSERT INTO users (email, display_name, pass_hash, created_at) VALUES (?, ?, ?, ?)')
       .run(email, displayName, hashPassword(password), Date.now());
     createSession(res, Number(info.lastInsertRowid), false);
+    recordHouseNotification('signup', Number(info.lastInsertRowid), displayName,
+      'New player signed up');
     return sendJson(res, 201, { ok: true, user: { email, displayName } });
   }
 
@@ -2362,6 +2500,12 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { ok: true });
     }
 
+    if (parts[2] === 'notifications' && parts[3] === 'seen' && method === 'POST') {
+      db.prepare('UPDATE house_notifications SET seen_at = ? WHERE seen_at IS NULL')
+        .run(Date.now());
+      return sendJson(res, 200, { ok: true, notifications: houseNotifications(50) });
+    }
+
     if (parts[2] === 'collector' && method === 'GET') {
       const rows = db.prepare(
         `SELECT u.id AS user_id, u.email, u.display_name,
@@ -2451,6 +2595,8 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, {
         customers: Object.values(customers), boards, collected, outstanding, signedUp,
         freeSquares,
+        notifications: houseNotifications(50),
+        emailAlerts: emailAlertStatus(),
         spinLock: slotSpinLock(),
         contests: contestRows, fantasy: fantasyRows,
         paymentMethods: paymentMethods(),
@@ -2797,7 +2943,12 @@ const HTML = `<!DOCTYPE html>
       <div class="err" id="houseErr"></div>
     </div>
     <div id="housePanel" class="hidden">
-      <h3>Create a board</h3>
+      <h3>🔔 House notifications <span id="notifBadge"></span></h3>
+      <p class="muted" id="emailAlertStatus"></p>
+      <div id="notifList"></div>
+      <button class="btn-ghost btn-sm" id="btnNotifSeen" style="margin-top:8px">Mark all seen</button>
+
+      <h3 style="margin-top:22px">Create a board</h3>
       <label>Board type</label>
       <select id="newType">
         <option value="main">Main board — 100 squares</option>
@@ -3372,6 +3523,26 @@ function loadCollector() {
         l.teams + ' teams • pot ' + money(l.pot) + ' • collected ' + money(l.collected) +
         ' • outstanding ' + money(l.outstanding) + '</p>';
     });
+    var notes = d.notifications || { unseen: 0, items: [] };
+    var badge = notes.unseen ? ' (' + notes.unseen + ' new)' : '';
+    $('notifBadge').textContent = badge;
+    $('btnHouse').textContent = 'House View' + badge;
+    var ea = d.emailAlerts || {};
+    $('emailAlertStatus').textContent = ea.configured
+      ? '📧 Email alerts ON — Omega hits and signups email to ' + (ea.recipient || 'the house') + '.'
+      : '📧 Email alerts not configured yet — set RESEND_API_KEY on Railway to email Omega hits and signups to ' + (ea.recipient || 'the house') + '.';
+    if (!notes.items.length) {
+      $('notifList').innerHTML = '<p class="muted">No alerts yet. Omega hits and new player signups will show here.</p>';
+    } else {
+      var nh = '<table class="list"><tr><th>Alert</th><th>When</th></tr>';
+      notes.items.forEach(function (n) {
+        var icon = n.kind === 'omega_hit' ? 'ΩΩΩ ' : '👋 ';
+        nh += '<tr' + (n.seen ? '' : ' style="font-weight:bold"') + '><td>' + icon +
+          '<b>' + esc(n.displayName) + '</b> — ' + esc(n.detail) + '</td><td>' +
+          new Date(n.createdAt).toLocaleString() + '</td></tr>';
+      });
+      $('notifList').innerHTML = nh + '</table>';
+    }
     var su = d.signedUp || [];
     if (!su.length) {
       $('signedUpList').innerHTML = '<p class="muted">Nobody has signed up yet.</p>';
@@ -3460,7 +3631,13 @@ function connectLive() {
   es.onmessage = function (ev) {
     var d;
     try { d = JSON.parse(ev.data); } catch (e) { return; }
-    if (d.type === 'free-square') {
+    if (d.type === 'house-notification') {
+      if (state.admin && d.notification) {
+        var hn = d.notification;
+        toast((hn.kind === 'omega_hit' ? 'ΩΩΩ ' : '👋 ') + hn.displayName + ' — ' + hn.detail);
+        loadCollector();
+      }
+    } else if (d.type === 'free-square') {
       toast('ΩΩΩ ' + d.name + ' hit the Omega bonus and won a FREE square!');
       loadBoards();
     } else if (d.type === 'claim') {
@@ -3539,6 +3716,11 @@ $('btnBack').addEventListener('click', function () {
   $('boardCard').classList.add('hidden');
   state.currentBoardId = null;
   loadBoards();
+});
+$('btnNotifSeen').addEventListener('click', function () {
+  api('/api/admin/notifications/seen', { method: 'POST', body: {} })
+    .then(function () { loadCollector(); })
+    .catch(function (e) { toast(e.message); });
 });
 $('btnHouse').addEventListener('click', function () {
   $('houseCard').classList.remove('hidden');
