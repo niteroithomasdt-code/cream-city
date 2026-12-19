@@ -219,14 +219,22 @@ function adminConfigured() {
   const row = db.prepare("SELECT value FROM settings WHERE key = 'admin_hash'").get();
   return !!row;
 }
+function associateConfigured() {
+  const row = db.prepare("SELECT value FROM settings WHERE key = 'associate_hash'").get();
+  return !!row;
+}
 function checkAdminPasscode(passcode) {
+  const code = String(passcode);
   if (process.env.ADMIN_PASSCODE) {
-    const a = Buffer.from(String(passcode));
+    const a = Buffer.from(code);
     const b = Buffer.from(process.env.ADMIN_PASSCODE);
-    return a.length === b.length && crypto.timingSafeEqual(a, b);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
+  } else {
+    const row = db.prepare("SELECT value FROM settings WHERE key = 'admin_hash'").get();
+    if (row && verifyPassword(code, row.value)) return true;
   }
-  const row = db.prepare("SELECT value FROM settings WHERE key = 'admin_hash'").get();
-  return row ? verifyPassword(String(passcode), row.value) : false;
+  const assoc = db.prepare("SELECT value FROM settings WHERE key = 'associate_hash'").get();
+  return assoc ? verifyPassword(code, assoc.value) : false;
 }
 
 /* Simple in-memory rate limit for auth endpoints (per IP). */
@@ -2129,6 +2137,7 @@ async function handleApi(req, res, url) {
       user: user ? { email: user.email, displayName: user.display_name } : null,
       admin,
       adminConfigured: adminConfigured(),
+      associateConfigured: associateConfigured(),
     });
   }
 
@@ -2300,6 +2309,18 @@ async function handleApi(req, res, url) {
     }
 
     if (!admin) return sendJson(res, 401, { error: 'House sign-in required.' });
+
+    if (parts[2] === 'associate-passcode' && method === 'POST') {
+      const passcode = String(body.passcode || '');
+      if (!passcode) {
+        db.prepare("DELETE FROM settings WHERE key = 'associate_hash'").run();
+        return sendJson(res, 200, { ok: true, associateConfigured: false });
+      }
+      if (passcode.length < 6) return sendJson(res, 400, { error: 'Associate code must be at least 6 characters.' });
+      db.prepare("INSERT INTO settings (key, value) VALUES ('associate_hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .run(hashPassword(passcode));
+      return sendJson(res, 200, { ok: true, associateConfigured: true });
+    }
 
     if (parts[2] === 'payment-settings' && method === 'POST') {
       const slots = [1, 2].map(n => ({
@@ -3034,6 +3055,15 @@ const HTML = `<!DOCTYPE html>
       </div>
       <button class="btn-gold" id="btnSavePaySettings">Save Payment Instructions</button>
 
+      <h3 style="margin-top:22px">Associate house code</h3>
+      <p class="muted" id="associateStatus"></p>
+      <p class="muted">A second code that opens House View, so your associate never needs your own code. Set it here, change it anytime, or clear it to shut your associate out.</p>
+      <label for="associatePass">Associate code (at least 6 characters)</label>
+      <input id="associatePass" type="password" autocomplete="new-password" placeholder="Type the associate code">
+      <button class="btn-gold" id="btnSaveAssociate">Save Associate Code</button>
+      <button class="btn-ghost btn-sm" id="btnClearAssociate" style="margin-top:8px">Remove Associate Code</button>
+      <div class="err" id="associateErr"></div>
+
       <h3 style="margin-top:22px">Slots spin lock</h3>
       <div id="spinLockHouse"></div>
 
@@ -3051,7 +3081,7 @@ const HTML = `<!DOCTYPE html>
 <div id="toast"></div>
 
 <script>
-var state = { user: null, admin: false, adminConfigured: true, boards: [], currentBoardId: null, authMode: 'signup', payment: null, freeArmed: false };
+var state = { user: null, admin: false, adminConfigured: true, associateConfigured: false, boards: [], currentBoardId: null, authMode: 'signup', payment: null, freeArmed: false };
 function $(id) { return document.getElementById(id); }
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -3141,6 +3171,7 @@ function renderWho() {
 function loadMe() {
   return api('/api/me').then(function (d) {
     state.user = d.user; state.admin = d.admin; state.adminConfigured = d.adminConfigured;
+    state.associateConfigured = !!d.associateConfigured; renderAssociateStatus();
     renderWho();
     if (state.user || state.admin) { loadBoards(); connectLive(); }
     if (state.user) loadPaymentInfo();
@@ -3735,10 +3766,38 @@ $('btnHouseLogin').addEventListener('click', function () {
     .then(function () {
       $('housePass').value = '';
       state.admin = true; state.adminConfigured = true;
-      renderWho(); loadBoards(); loadCollector(); connectLive();
+      renderWho(); loadBoards(); loadCollector(); connectLive(); loadMe();
       toast('House view open.');
     })
     .catch(function (e) { showErr('houseErr', e.message); });
+});
+function renderAssociateStatus() {
+  var el = $('associateStatus');
+  if (el) el.textContent = state.associateConfigured
+    ? 'Associate code is ON — your associate can open House View with it.'
+    : 'No associate code set yet.';
+}
+$('btnSaveAssociate').addEventListener('click', function () {
+  showErr('associateErr', '');
+  api('/api/admin/associate-passcode', { method: 'POST', body: { passcode: $('associatePass').value } })
+    .then(function (d) {
+      $('associatePass').value = '';
+      state.associateConfigured = !!d.associateConfigured;
+      renderAssociateStatus();
+      toast('Associate code saved — give that code to your associate.');
+    })
+    .catch(function (e) { showErr('associateErr', e.message); });
+});
+$('btnClearAssociate').addEventListener('click', function () {
+  showErr('associateErr', '');
+  api('/api/admin/associate-passcode', { method: 'POST', body: { passcode: '' } })
+    .then(function () {
+      $('associatePass').value = '';
+      state.associateConfigured = false;
+      renderAssociateStatus();
+      toast('Associate code removed — that code no longer opens House View.');
+    })
+    .catch(function (e) { showErr('associateErr', e.message); });
 });
 $('btnSavePaySettings').addEventListener('click', function () {
   api('/api/admin/payment-settings', { method: 'POST', body: {
