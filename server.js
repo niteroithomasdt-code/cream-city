@@ -625,17 +625,21 @@ function espnGames(data, sport, label) {
   for (const e of (data && data.events) || []) {
     const comp = (e.competitions || [])[0] || {};
     const teams = {};
+    const scores = {};
     for (const c of comp.competitors || []) {
       teams[c.homeAway] = c.team && c.team.displayName;
+      scores[c.homeAway] = c.score != null ? String(c.score) : null;
     }
     if (!teams.away || !teams.home) continue;
     const state = e.status && e.status.type && e.status.type.state;
-    if (state === 'post') continue; // finished
     out.push({
       id: String(e.id),
       sport,
       away: teams.away,
       home: teams.home,
+      awayScore: scores.away,
+      homeScore: scores.home,
+      state: state || null,
       startTime: new Date(e.date).toISOString(),
       venue: (comp.venue && comp.venue.fullName) || null,
       label: label || null,
@@ -652,7 +656,7 @@ async function fetchNflSchedule() {
   const currentWeek = (current.week && current.week.number) || 1;
   const jobs = [];
   if (seasonType <= 2) {
-    for (let w = Math.max(1, currentWeek); w <= 18; w++) {
+    for (let w = Math.max(1, currentWeek - 1); w <= 18; w++) {
       jobs.push(fetchJson(base + '?seasontype=2&week=' + w)
         .then(d => espnGames(d, 'nfl', 'Week ' + w)).catch(() => []));
     }
@@ -678,7 +682,7 @@ async function fetchNflSchedule() {
 async function fetchNbaSchedule() {
   const base = 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=';
   const days = [];
-  for (let i = 0; i < 45; i++) {
+  for (let i = -7; i < 45; i++) {
     const d = new Date(Date.now() + i * 86400000);
     days.push(d.toISOString().slice(0, 10).replace(/-/g, ''));
   }
@@ -716,12 +720,15 @@ async function fetchMlbSchedule() {
   for (const day of (data && data.dates) || []) {
     for (const g of day.games || []) {
       const state = (g.status && g.status.detailedState) || '';
-      if (/final|game over|completed|cancelled|postponed/i.test(state)) continue;
+      if (/cancelled|postponed/i.test(state)) continue;
       games.push({
         id: String(g.gamePk),
         sport: 'mlb',
         away: g.teams.away.team.name,
         home: g.teams.home.team.name,
+        awayScore: g.teams.away.score != null ? String(g.teams.away.score) : null,
+        homeScore: g.teams.home.score != null ? String(g.teams.home.score) : null,
+        state: /final|game over|completed/i.test(state) ? 'post' : null,
         startTime: new Date(g.gameDate).toISOString(),
         venue: (g.venue && g.venue.name) || null,
         label: typeLabels[g.gameType] || null,
@@ -735,7 +742,7 @@ async function fetchMlbSchedule() {
 async function fetchEspnByDays(path, sport, numDays) {
   const base = 'https://site.api.espn.com/apis/site/v2/sports/' + path + '/scoreboard?dates=';
   const days = [];
-  for (let i = 0; i < numDays; i++) {
+  for (let i = -7; i < numDays; i++) {
     const d = new Date(Date.now() + i * 86400000);
     days.push(d.toISOString().slice(0, 10).replace(/-/g, ''));
   }
@@ -764,7 +771,7 @@ async function getSchedule(sport) {
     ncaam: () => fetchEspnByDays('basketball/mens-college-basketball', 'ncaam', 30),
     ncaabaseball: () => fetchEspnByDays('baseball/college-baseball', 'ncaabaseball', 90),
   };
-  const cutoff = Date.now() - 3 * 3600000; // keep today's games that just started
+  const cutoff = Date.now() - 8 * 86400000; // keep previous scores from the last week
   const games = (await fetchers[sport]())
     .filter(g => new Date(g.startTime).getTime() >= cutoff)
     .sort((a, b) => a.startTime < b.startTime ? -1 : 1);
@@ -3868,15 +3875,26 @@ function renderGameList() {
     $('gameList').innerHTML = '<p class="muted">No games match that team.</p>';
     return;
   }
-  var shown = matches.slice(0, 100);
-  $('gameList').innerHTML = shown.map(function (g, i) {
+  var previous = matches.filter(function (g) { return g.state === 'post'; })
+    .sort(function (a, b) { return a.startTime < b.startTime ? 1 : -1; }).slice(0, 20);
+  var upcoming = matches.filter(function (g) { return g.state !== 'post'; });
+  var prevHtml = '';
+  if (previous.length) {
+    prevHtml = '<p class="muted" style="margin-top:10px"><b>Previous scores</b></p>' + previous.map(function (g) {
+      return '<div class="boardlink"><div class="t">' + esc(g.away) + ' ' + esc(g.awayScore == null ? '' : g.awayScore) +
+        ' at ' + esc(g.home) + ' ' + esc(g.homeScore == null ? '' : g.homeScore) + '</div>' +
+        '<div class="muted">Final • ' + esc(fmtCT(g.startTime)) + (g.label ? ' • ' + esc(g.label) : '') + '</div></div>';
+    }).join('') + '<p class="muted" style="margin-top:10px"><b>Upcoming games — tap one to pick it</b></p>';
+  }
+  var shown = upcoming.slice(0, 100);
+  $('gameList').innerHTML = prevHtml + shown.map(function (g, i) {
     return '<button type="button" class="boardlink" data-game="' + scheduleGames.indexOf(g) + '">' +
       '<div class="t">' + esc(g.away) + ' at ' + esc(g.home) + '</div>' +
       '<div class="muted">🕐 ' + esc(fmtCT(g.startTime)) +
       (g.label ? ' • ' + esc(g.label) : '') +
       (g.venue ? ' • ' + esc(g.venue) : '') + '</div></button>';
   }).join('') + (matches.length > shown.length
-    ? '<p class="muted">Showing first ' + shown.length + ' of ' + matches.length + ' games — filter by team to narrow it down.</p>' : '');
+    ? '<p class="muted">Showing first ' + shown.length + ' of ' + upcoming.length + ' upcoming games — filter by team to narrow it down.</p>' : '');
   Array.prototype.forEach.call($('gameList').querySelectorAll('[data-game]'), function (el) {
     el.addEventListener('click', function () {
       var g = scheduleGames[Number(el.getAttribute('data-game'))];
@@ -4735,6 +4753,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/' || url.pathname === '/index.html') {
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'same-origin',
       });
@@ -4757,6 +4776,13 @@ const server = http.createServer(async (req, res) => {
     if (!res.headersSent) sendJson(res, 500, { error: 'Server error.' });
   }
 });
+
+// Warm the schedule cache so the first Load Games tap is fast.
+setTimeout(() => {
+  ['nfl', 'ncaaf', 'nba', 'ncaam'].forEach(sport => {
+    getSchedule(sport).catch(() => {});
+  });
+}, 1000);
 
 server.listen(PORT, () => {
   console.log('Cream City listening on port ' + PORT + ' (db: ' + DB_PATH + ')');
