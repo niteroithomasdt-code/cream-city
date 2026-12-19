@@ -603,11 +603,15 @@ const SCHEDULE_TTL = 30 * 60 * 1000;
 
 async function fetchJson(url) {
   let lastErr = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const urls = [url];
+  if (url.indexOf('site.api.espn.com') !== -1) {
+    urls.push(url.replace('site.api.espn.com', 'site.web.api.espn.com'));
+  }
+  for (let attempt = 0; attempt < urls.length; attempt++) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 7000);
+    const timer = setTimeout(() => ctrl.abort(), 6000);
     try {
-      const r = await fetch(url, {
+      const r = await fetch(urls[attempt], {
         signal: ctrl.signal,
         headers: { 'User-Agent': 'CreamCity/1.0', 'Accept': 'application/json' },
       });
@@ -3813,7 +3817,7 @@ $('btnHouseLogin').addEventListener('click', function () {
     .then(function () {
       $('housePass').value = '';
       state.admin = true; state.adminConfigured = true;
-      renderWho(); loadBoards(); loadCollector(); connectLive(); loadMe();
+      renderWho(); loadBoards(); loadCollector(); connectLive(); loadMe(); loadGames();
       toast('House view open.');
     })
     .catch(function (e) { showErr('houseErr', e.message); });
