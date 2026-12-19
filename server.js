@@ -599,6 +599,8 @@ function paymentInfoFor(user) {
  * Any failure returns an empty list + error note; manual board
  * creation always still works. */
 const scheduleCache = new Map(); // sport -> { at, games }
+const scheduleStatus = {}; // sport -> { ok, count, error, at }
+const scheduleInFlight = new Map();
 const SCHEDULE_TTL = 30 * 60 * 1000;
 
 async function fetchJson(url) {
@@ -636,8 +638,12 @@ function espnGames(data, sport, label) {
     }
     if (!teams.away || !teams.home) continue;
     const state = e.status && e.status.type && e.status.type.state;
+    const odds = (comp.odds || [])[0] || null;
     out.push({
       id: String(e.id),
+      spread: odds && typeof odds.spread === 'number' ? odds.spread : null,
+      overUnder: odds && typeof odds.overUnder === 'number' ? odds.overUnder : null,
+      oddsDetails: odds && odds.details ? odds.details : null,
       sport,
       away: teams.away,
       home: teams.home,
@@ -769,6 +775,9 @@ async function fetchEspnByDays(path, sport, numDays) {
 async function getSchedule(sport) {
   const hit = scheduleCache.get(sport);
   if (hit && Date.now() - hit.at < SCHEDULE_TTL) return { games: hit.games, cached: true };
+  if (scheduleInFlight.has(sport)) return scheduleInFlight.get(sport);
+  const work = (async () => {
+  try {
   const fetchers = {
     nfl: fetchNflSchedule, nba: fetchNbaSchedule, mlb: fetchMlbSchedule,
     ncaaf: () => fetchEspnByDays('football/college-football', 'ncaaf', 45),
@@ -780,7 +789,17 @@ async function getSchedule(sport) {
     .filter(g => new Date(g.startTime).getTime() >= cutoff)
     .sort((a, b) => a.startTime < b.startTime ? -1 : 1);
   scheduleCache.set(sport, { at: Date.now(), games });
+  scheduleStatus[sport] = { ok: true, count: games.length, at: new Date().toISOString() };
   return { games, cached: false };
+  } catch (e) {
+    scheduleStatus[sport] = { ok: false, error: String(e && e.message || e), at: new Date().toISOString() };
+    throw e;
+  } finally {
+    scheduleInFlight.delete(sport);
+  }
+  })();
+  scheduleInFlight.set(sport, work);
+  return work;
 }
 
 
@@ -2292,6 +2311,9 @@ async function handleApi(req, res, url) {
     }
   }
 
+  if (parts[1] === 'schedule-status' && method === 'GET') {
+    return sendJson(res, 200, { status: scheduleStatus });
+  }
   /* ---- Game schedule picker (NFL / NBA / MLB) ---- */
   if (parts[1] === 'schedule' && method === 'GET') {
     if (!user && !admin) return sendJson(res, 401, { error: 'Sign in first.' });
@@ -3896,6 +3918,8 @@ function renderGameList() {
       '<div class="t">' + esc(g.away) + ' at ' + esc(g.home) + '</div>' +
       '<div class="muted">🕐 ' + esc(fmtCT(g.startTime)) +
       (g.label ? ' • ' + esc(g.label) : '') +
+      (g.spread != null ? ' • Spread: ' + esc(spreadText(g)) : '') +
+      (g.overUnder != null ? ' • O/U ' + g.overUnder : '') +
       (g.venue ? ' • ' + esc(g.venue) : '') + '</div></button>';
   }).join('') + (matches.length > shown.length
     ? '<p class="muted">Showing first ' + shown.length + ' of ' + upcoming.length + ' upcoming games — filter by team to narrow it down.</p>' : '');
@@ -4100,14 +4124,14 @@ function renderContest(kind, c) {
     var pick = myPicks[g.id];
     html += '<div style="border:1.5px solid #cfe3d4;border-radius:12px;padding:10px;margin:8px 0">' +
       '<div class="muted">🕐 ' + esc(fmtCT(g.startTime)) +
-      (kind === 'parlay' ? ' • ' + esc(spreadText(g)) +
-        (g.spreadSource ? ' <span>(' + esc(g.spreadSource) + ')</span>' : '') : '') +
+      ' • ' + esc(spreadText(g)) +
+        (g.spreadSource ? ' <span>(' + esc(g.spreadSource) + ')</span>' : '') +
       (g.final ? ' • <b>FINAL: ' + esc(g.away) + ' ' + g.awayScore + ', ' + esc(g.home) + ' ' + g.homeScore + '</b>' : '') +
       '</div><div class="row" style="margin-top:6px">' +
       ['away', 'home'].map(function (side) {
         var team = side === 'away' ? g.away : g.home;
         var line = '';
-        if (kind === 'parlay' && g.spread != null) {
+        if (g.spread != null) {
           var s = side === 'home' ? g.spread : -g.spread;
           line = ' (' + (s > 0 ? '+' + s : s) + ')';
         }
@@ -4121,11 +4145,9 @@ function renderContest(kind, c) {
         '<input type="number" inputmode="numeric" placeholder="' + esc(g.away) + ' final" id="fs-' + kind + '-' + g.id + '-a" value="' + (g.awayScore == null ? '' : g.awayScore) + '">' +
         '<input type="number" inputmode="numeric" placeholder="' + esc(g.home) + ' final" id="fs-' + kind + '-' + g.id + '-h" value="' + (g.homeScore == null ? '' : g.homeScore) + '">' +
         '<button type="button" class="btn-ghost btn-sm" data-score="' + kind + ':' + c.id + ':' + g.id + '">Post Final</button></div>';
-      if (kind === 'parlay') {
-        html += '<div class="row" style="margin-top:6px">' +
-          '<input type="number" step="0.5" inputmode="decimal" placeholder="Home spread (e.g. -3.5)" id="sp-' + g.id + '" value="' + (g.spread == null ? '' : g.spread) + '">' +
-          '<button type="button" class="btn-ghost btn-sm" data-spread="' + c.id + ':' + g.id + '">Set House Line</button></div>';
-      }
+      html += '<div class="row" style="margin-top:6px">' +
+        '<input type="number" step="0.5" inputmode="decimal" placeholder="Home spread (e.g. -3.5)" id="sp-' + g.id + '" value="' + (g.spread == null ? '' : g.spread) + '">' +
+        '<button type="button" class="btn-ghost btn-sm" data-spread="' + c.id + ':' + g.id + '">Set House Line</button></div>';
     }
     html += '</div>';
   });
@@ -4140,7 +4162,7 @@ function renderContest(kind, c) {
       (mine ? 'Update My Ticket' : 'Enter Ticket — ' + money(c.entryFee)) + '</button>' +
       '<p class="muted" style="margin-top:6px">' +
       (kind === 'pickem'
-        ? 'Pick every game. You can change picks until the first kickoff.'
+        ? 'Pick every game winner — point spreads are shown on each game. You can change picks until the first kickoff.'
         : 'Tap exactly ' + c.picksRequired + ' teams against the spread. You can change picks until your earliest picked game kicks off.') +
       ' ' + esc(payLine(c.entryFee)) + ' The house marks you paid.</p>';
   }
@@ -4225,9 +4247,9 @@ function renderContest(kind, c) {
   Array.prototype.forEach.call($(kind + 'Detail').querySelectorAll('[data-spread]'), function (el) {
     el.addEventListener('click', function () {
       var p = el.getAttribute('data-spread').split(':');
-      api('/api/admin/parlay/' + p[0] + '/spread', { method: 'POST', body: {
+      api('/api/admin/' + kind + '/' + p[0] + '/spread', { method: 'POST', body: {
         gameId: Number(p[1]), spread: Number($('sp-' + p[1]).value)
-      }}).then(function () { toast('House line set.'); loadContests('parlay'); })
+      }}).then(function () { toast('House line set.'); loadContests(kind); })
         .catch(function (e) { toast(e.message); });
     });
   });
