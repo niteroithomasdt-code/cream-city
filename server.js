@@ -138,6 +138,9 @@ const SPORTS = {
   boxing:        { label: 'Boxing',        periods: ['Round 4', 'Round 8', 'Round 11', 'Final'] },
   golf:          { label: 'Golf',          periods: ['Round 1', 'Round 2', 'Round 3', 'Final Round'] },
   horse_racing:  { label: 'Horse Racing',  periods: ['Race 1', 'Race 2', 'Race 3', 'Feature Race'] },
+  college_football:   { label: 'College Football',   periods: ['1st Quarter', 'Halftime', '3rd Quarter', 'Final'] },
+  college_basketball: { label: 'College Basketball', periods: ['1st Half', 'Halftime', '2nd Half', 'Final'] },
+  college_baseball:   { label: 'College Baseball',   periods: ['3rd Inning', '5th Inning', '7th Inning', 'Final'] },
   other:         { label: 'Other',         periods: ['Period 1', 'Period 2', 'Period 3', 'Final'] },
 };
 function periodLabels(sport) {
@@ -600,9 +603,9 @@ const SCHEDULE_TTL = 30 * 60 * 1000;
 
 async function fetchJson(url) {
   let lastErr = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 2; attempt++) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 10000);
+    const timer = setTimeout(() => ctrl.abort(), 7000);
     try {
       const r = await fetch(url, {
         signal: ctrl.signal,
@@ -729,10 +732,38 @@ async function fetchMlbSchedule() {
   return games;
 }
 
+async function fetchEspnByDays(path, sport, numDays) {
+  const base = 'https://site.api.espn.com/apis/site/v2/sports/' + path + '/scoreboard?dates=';
+  const days = [];
+  for (let i = 0; i < numDays; i++) {
+    const d = new Date(Date.now() + i * 86400000);
+    days.push(d.toISOString().slice(0, 10).replace(/-/g, ''));
+  }
+  const games = [];
+  const seen = new Set();
+  for (let i = 0; i < days.length; i += 15) {
+    const batch = days.slice(i, i + 15).map(day =>
+      fetchJson(base + day).then(d => espnGames(d, sport, null)).catch(() => []));
+    for (const list of await Promise.all(batch)) {
+      for (const g of list) {
+        if (seen.has(g.id)) continue;
+        seen.add(g.id);
+        games.push(g);
+      }
+    }
+  }
+  return games;
+}
+
 async function getSchedule(sport) {
   const hit = scheduleCache.get(sport);
   if (hit && Date.now() - hit.at < SCHEDULE_TTL) return { games: hit.games, cached: true };
-  const fetchers = { nfl: fetchNflSchedule, nba: fetchNbaSchedule, mlb: fetchMlbSchedule };
+  const fetchers = {
+    nfl: fetchNflSchedule, nba: fetchNbaSchedule, mlb: fetchMlbSchedule,
+    ncaaf: () => fetchEspnByDays('football/college-football', 'ncaaf', 45),
+    ncaam: () => fetchEspnByDays('basketball/mens-college-basketball', 'ncaam', 30),
+    ncaabaseball: () => fetchEspnByDays('baseball/college-baseball', 'ncaabaseball', 90),
+  };
   const cutoff = Date.now() - 3 * 3600000; // keep today's games that just started
   const games = (await fetchers[sport]())
     .filter(g => new Date(g.startTime).getTime() >= cutoff)
@@ -2254,8 +2285,8 @@ async function handleApi(req, res, url) {
   if (parts[1] === 'schedule' && method === 'GET') {
     if (!user && !admin) return sendJson(res, 401, { error: 'Sign in first.' });
     const sport = String(url.searchParams.get('sport') || '').toLowerCase();
-    if (!['nfl', 'nba', 'mlb'].includes(sport)) {
-      return sendJson(res, 400, { error: 'Pick a sport: nfl, nba, or mlb.' });
+    if (!['nfl', 'nba', 'mlb', 'ncaaf', 'ncaam', 'ncaabaseball'].includes(sport)) {
+      return sendJson(res, 400, { error: 'Pick a sport first.' });
     }
     try {
       const { games, cached } = await getSchedule(sport);
@@ -3000,6 +3031,9 @@ const HTML = `<!DOCTYPE html>
         <option value="baseball">Baseball</option>
         <option value="boxing">Boxing</option>
         <option value="golf">Golf</option>
+        <option value="college_football">College Football</option>
+        <option value="college_basketball">College Basketball</option>
+        <option value="college_baseball">College Baseball</option>
         <option value="horse_racing">Horse Racing</option>
         <option value="other">Other</option>
       </select>
@@ -3761,7 +3795,7 @@ $('btnNotifSeen').addEventListener('click', function () {
 });
 $('btnHouse').addEventListener('click', function () {
   $('houseCard').classList.remove('hidden');
-  if (state.admin) loadCollector();
+  if (state.admin) { loadCollector(); if (!scheduleGames.length) loadGames(); }
   $('houseCard').scrollIntoView({ behavior: 'smooth' });
   if (!state.admin) { try { $('housePass').focus(); } catch (e) {} }
 });
@@ -3823,7 +3857,7 @@ $('btnHouseLogout').addEventListener('click', function () {
 /* Game schedule picker (NFL / NBA / MLB) */
 var pickedGame = null;
 var scheduleGames = [];
-var SCHEDULE_SPORTS = { football: 'nfl', basketball: 'nba', baseball: 'mlb' };
+var SCHEDULE_SPORTS = { football: 'nfl', basketball: 'nba', baseball: 'mlb', college_football: 'ncaaf', college_basketball: 'ncaam', college_baseball: 'ncaabaseball' };
 function renderGameList() {
   var filter = ($('gameFilter').value || '').toLowerCase();
   var matches = scheduleGames.filter(function (g) {
@@ -3867,12 +3901,17 @@ $('newSport').addEventListener('change', function () {
   $('gameList').innerHTML = '';
   $('pickedGameNote').textContent = '';
   updatePickerVisibility();
+  loadGames();
 });
 $('gameFilter').addEventListener('input', renderGameList);
-$('btnLoadGames').addEventListener('click', function () {
+function loadGames() {
   var sport = SCHEDULE_SPORTS[$('newSport').value];
-  if (!sport) return;
-  $('gameList').innerHTML = '<p class="muted">Loading games…</p>';
+  if (!sport) {
+    $('gameList').innerHTML = '<p class="muted">No schedule list for this sport — type the teams in below.</p>';
+    return;
+  }
+  $('btnLoadGames').textContent = 'Loading games…';
+  $('gameList').innerHTML = '<p class="muted">Loading games… give it a few seconds.</p>';
   api('/api/schedule?sport=' + sport).then(function (d) {
     scheduleGames = d.games || [];
     if (!scheduleGames.length) {
@@ -3884,9 +3923,12 @@ $('btnLoadGames').addEventListener('click', function () {
     }
     renderGameList();
   }).catch(function (e) {
-    $('gameList').innerHTML = '<p class="muted">' + esc(e.message) + ' You can still create the board manually below.</p>';
+    $('gameList').innerHTML = '<p class="muted">' + esc(e.message) + ' Tap Load Upcoming Games to try again, or create the board manually below.</p>';
+  }).then(function () {
+    $('btnLoadGames').textContent = '📅 Load Upcoming Games';
   });
-});
+}
+$('btnLoadGames').addEventListener('click', loadGames);
 updatePickerVisibility();
 
 $('newPricePreset').addEventListener('change', function () {
