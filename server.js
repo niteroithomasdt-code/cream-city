@@ -599,16 +599,22 @@ const scheduleCache = new Map(); // sport -> { at, games }
 const SCHEDULE_TTL = 30 * 60 * 1000;
 
 async function fetchJson(url) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 12000);
-  try {
-    const r = await fetch(url, {
-      signal: ctrl.signal,
-      headers: { 'User-Agent': 'CreamCity/1.0', 'Accept': 'application/json' },
-    });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    return await r.json();
-  } finally { clearTimeout(timer); }
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    try {
+      const r = await fetch(url, {
+        signal: ctrl.signal,
+        headers: { 'User-Agent': 'CreamCity/1.0', 'Accept': 'application/json' },
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return await r.json();
+    } catch (e) {
+      lastErr = e;
+    } finally { clearTimeout(timer); }
+  }
+  throw lastErr || new Error('Fetch failed');
 }
 
 function espnGames(data, sport, label) {
@@ -638,7 +644,7 @@ function espnGames(data, sport, label) {
 
 async function fetchNflSchedule() {
   const base = 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard';
-  const current = await fetchJson(base);
+  const current = await fetchJson(base).catch(() => ({}));
   const seasonType = (current.season && current.season.type) || 2;
   const currentWeek = (current.week && current.week.number) || 1;
   const jobs = [];
@@ -675,8 +681,8 @@ async function fetchNbaSchedule() {
   }
   const games = [];
   const seen = new Set();
-  for (let i = 0; i < days.length; i += 6) {
-    const batch = days.slice(i, i + 6).map(day =>
+  for (let i = 0; i < days.length; i += 15) {
+    const batch = days.slice(i, i + 15).map(day =>
       fetchJson(base + day).then(d => espnGames(d, 'nba', null)).catch(() => []));
     for (const list of await Promise.all(batch)) {
       for (const g of list) {
